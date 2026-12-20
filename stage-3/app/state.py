@@ -183,7 +183,8 @@ class State(object):
         self._open_cache = collections.OrderedDict()   # day -> open exposures (past days only)
         self._sum_cache = {}                           # day -> summary (past days only)
         self.plans = {}            # day -> plan dict
-        self.scans_log = []
+        self.scans_log = []        # (deployment id, day, ((eco, package, version text), ...))
+        self._vint = {}            # (eco, package, text) -> (package, (version key, text), triple)
         self.changes_log = []
         self.idem = {}             # (scope, key) -> (fingerprint, status, body_text)
 
@@ -343,11 +344,23 @@ class State(object):
     def _a_exploited(self, e):
         self.advisories[e["id"]].exploited_day = e["day"]
 
+    def vint(self, eco, name, text):
+        """One shared object per distinct (package, version text) a scan ever reported: a long
+        history of scans would otherwise hold a copy of every entry."""
+        t = self._vint.get((eco, name, text))
+        if t is None:
+            t = ((eco, name), (parse_version(eco, text), text), (eco, name, text))
+            self._vint[(eco, name, text)] = t
+        return t
+
     def _a_scan(self, e):
         dep = self.deployments[e["dep"]]
         new = {}
+        triples = []
         for eco, name, text in e["packages"]:
-            new[(eco, name)] = (parse_version(eco, text), text)
+            t = self.vint(eco, name, text)
+            new[t[0]] = t[1]
+            triples.append(t[2])
         for pkg in dep.packages:
             if pkg not in new:
                 self.running[pkg].discard(dep.id)
@@ -358,11 +371,8 @@ class State(object):
         dep.snap_days.append(e["day"])
         dep.packages = new
         dep.last_scan_day = e["day"]
-        self.scans_log.append({
-            "deployment_id": dep.id, "day": e["day"],
-            "packages": [{"ecosystem": p[0], "package": p[1], "version": t}
-                         for p, (_k, t) in sorted(new.items())],
-        })
+        triples.sort()
+        self.scans_log.append((dep.id, e["day"], tuple(triples)))
         self._recompute_dep(dep, e["day"])
 
     def _a_change(self, e):
@@ -619,7 +629,9 @@ class State(object):
             "yanks": list(self.yanks_log),
             "freezes": list(self.freezes_log),
             "advisories": [a.view() for a in self.advisories.values()],
-            "scans": list(self.scans_log),
+            "scans": [{"deployment_id": d, "day": day,
+                       "packages": [{"ecosystem": p[0], "package": p[1], "version": p[2]}
+                                    for p in pk]} for d, day, pk in self.scans_log],
             "changes": list(self.changes_log),
             "exposures": exposures,
             "plans": list(self.plans.values()),
@@ -946,10 +958,12 @@ class State(object):
             for p in list_of(s["packages"], "packages"):
                 check_fields(p, ("ecosystem", "package", "version"), what="package entry")
                 pkg = pkg_of(p)
-                held[pkg] = (parse_version(pkg[0], p["version"]), p["version"])
-                pk.append({"ecosystem": pkg[0], "package": pkg[1], "version": p["version"]})
-            st.scans_log.append({"deployment_id": s["deployment_id"], "day": sday,
-                                 "packages": pk})
+                if type(p["version"]) is not str:
+                    fail("version must be a string")
+                t = st.vint(pkg[0], pkg[1], p["version"])
+                held[t[0]] = t[1]
+                pk.append(t[2])
+            st.scans_log.append((s["deployment_id"], sday, tuple(pk)))
             dep = st.deployments[s["deployment_id"]]
             if dep.snap_days and dep.snap_days[-1] > sday:
                 fail("scans of a deployment are in day order")

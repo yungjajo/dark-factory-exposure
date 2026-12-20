@@ -1,13 +1,13 @@
-# Exposure — Stage 2: build and run
+# Exposure — Stage 3: build and run
 
 Python 3.12, **standard library only** (no runtime dependency to download or justify).
-Run all commands from this directory (`stage-2/`).
+Run all commands from this directory (`stage-3/`).
 
 ## Build and start (one command each)
 
 ```sh
-docker build -t exposure-stage2 .
-docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-stage2
+docker build -t exposure-stage3 .
+docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-stage3
 ```
 
 `GET http://localhost:8080/health` answers `200` once the journal has been replayed (`503`
@@ -30,36 +30,95 @@ mount a volume (`-v exposure-data:/data`); a plain `docker restart` / `docker ki
 ## Dev tests
 
 ```sh
-python -B -m unittest discover -s tests -v      # API, versions, plans vs. independent oracles (stage-1 and stage-2 policy),
-                                                 # durability, import/export (incl. a real stage-1 export from ../stage-1), dashboard page
-python -B tests/loadtest.py                      # section 2 maximum volume, prints the slowest request per kind
+python -B -m unittest discover -s tests -v      # stage-1/2 suites (API, versions, durability, import/export, dashboard) and
+                                                 # test_stage3.py: requires, via, rule 3/4 against a brute-force oracle, as_of, stage-2 import
+python -B tests/loadtest.py                      # section 2 maximum volume over HTTP (requires on every release, as_of reads, 50 readers)
+python -B tests/plan_stress.py [REQ] [SLOTS]     # planner timing at maximum volume, in process; prints how often the time valve fired
+ORACLE_N=600 ORACLE_SEED=7 python -B -m unittest discover -s tests -p test_stage3.py -k random_small   # more oracle instances
 ```
 
-The tests start the real service as a subprocess in a temporary data dir and kill it hard
-to prove restart durability. They need nothing beyond Python 3.12.
+The tests start the real service as a subprocess in a temporary data dir and kill it hard to
+prove restart durability. They also start the real `../stage-1` and `../stage-2` services to
+produce the documents the upgrade imports must accept. They need nothing beyond Python 3.12.
 
-## Stage 2 at a glance
+## Stage 3 at a glance
 
-* **Ecosystems** `plain`, `wren`, `heron`, `crane` (`app/versions.py`): a package is its
-  ecosystem and name; every version is parsed and ordered by its ecosystem; "the same version"
-  means neither is older (`heron 1.0` = `1.0.0` = `0!1.0`; `wren` ignores build metadata;
-  `crane 1.02` = `1.2` = `1.2-0`). Records keep the version text as the request wrote it.
-* **Plans** count slots: upgrades of one non-`plain` package to the same version share a slot,
-  each `plain` upgrade has its own. The planner is the stage-2 starting policy (`app/planner.py`):
-  no frozen deployment, no yanked release, the oldest version that fits the remaining slots.
-* `POST /yanks` (feed), `POST /freezes` (team, ops), `GET /exposures?ecosystem=`.
-* `POST /_test/import` also takes a document exported by the stage-1 service (everything in it
-  is `plain`; previously completed responses are repeated byte for byte). Stage-2 exports are
-  format `exposure-stage2-state` version 2.
-* `GET /dashboard` (no token) serves the operations page, `/dashboard.js` and `/dashboard.css`
-  (the only files it loads; no other host). The token lives in the input only, rows are
-  written with `textContent`, and a response is only shown if it is the latest request.
-
-Browser check of the dashboard (optional; needs `pip install playwright` and a browser):
-`python tests/dashboard_smoke.py http://127.0.0.1:8080 <new-screenshot-dir>` against a running
-service.
+* **`requires`** (`app/validate.py: parse_requires`): a release may carry up to 10
+  `{"package", "range"}` entries naming another package of the same ecosystem (not itself,
+  once each); ranges follow the release's ecosystem; the record always shows `requires`.
+  A malformed `requires` is `422` before any state check (so before `409 already_released`).
+* **`via`** (`State.via_map`): the top-level packages (those no other running package requires,
+  whether or not the requirement holds) from which an exposure's package is reached through
+  requirements between the packages the deployment runs; names in string order. A set of
+  packages that only require one another and that nothing else requires has no top-level
+  package, so `via` is `[]` for it.
+* **Plans** (`app/planner.py`): a deployment's upgrades in a plan are judged together (rule 3):
+  after them every requirement of an upgraded package holds (the required package must run, at
+  an acceptable version) and so does every requirement *on* an upgraded package; requirements
+  between two packages that stay as they are are not looked at. The starting policy is the
+  stage-3 one: walk the list, add a single upgrade (to the oldest version that closes the
+  exposure and that rule 3 and the slots allow), walk again; when a walk adds nothing take the
+  first exposure of the list that a *set* of upgrades of its deployment would close and add a
+  set with the fewest upgrades, then the fewest new slots (an upgrade joining a slot already
+  taken is free), then the oldest versions in (ecosystem, package) order; walk again; stop when
+  there is none. Stopping is rule 4.
+* **`as_of`** on `GET /exposures`, `GET /summary` and `GET /deployments/{id}`: see the
+  assumptions below. History is derived from the same state the journal rebuilds (every scan, every
+  change and every exposure's opening and closing day are kept), so it survives `kill -9`
+  and export/import. Answers for days before the highest accepted day cannot change any more and are
+  cached; `as_of` equal to the highest day takes the same path as no `as_of`.
+* **Upgrades**: `POST /_test/import` takes this service's documents (format
+  `exposure-stage3-state`, version 3), the stage-2 service's (`exposure-stage2-state`) and the
+  stage-1 service's (`exposure-stage1-state`). Documents from the older services get
+  `requires: []` on every release, keep every package's ecosystem, and set the **`as_of` floor** to
+  the highest day the document records: an earlier `as_of` is `422`. The floor is part of
+  this service's own export, so it survives export/import and restarts.
+* Stage 2 contracts are unchanged: ecosystems, slots, yanks, freezes, `GET /exposures?ecosystem=`,
+  the dashboard (`/dashboard`, no token; `via` is an extra field it ignores).
 
 ## Assumptions (where the specification is ambiguous)
+
+Stage-1/2 assumptions A1-A11 below still hold. Stage 3 adds:
+
+* **A12 — `requires` entries.** Exactly `package` and `range` (both required); the range has
+  both keys `introduced` and `fixed` (each may be `null`), as for an advisory; bounds are
+  validated in the release's ecosystem and `introduced` must be older than `fixed`. Order is kept as
+  published. A release is "the same release" by same-version class whatever `requires` says.
+* **A13 — requirements and releases.** A package requires another on a deployment when the
+  release of the version the deployment runs lists it (the release is found by same-version class).
+  A required package the deployment does not run means the requirement does not hold.
+* **A14 — rule 3 (plans), formally.** With `R` what the deployment runs, `E` its upgrades in
+  the plan and `R'` = `R` with `E` applied, every upgrade is a released, non-yanked, strictly
+  newer version, at most one per package, and: (a) for every upgraded package and every
+  requirement of the release of `R'[p]`, the required package is in `R'` and `R'[q]` is inside
+  the range; (b) for every package `p` of `R'` and every requirement of its release naming an
+  upgraded package `q`, `R'[q]` is inside the range. Requirements between two packages that are
+  not upgraded are not checked (they may already be broken). Slots: as stage 2, per plan.
+* **A15 — rule 4.** A plan with fewer than `slots` slots is valid only when no non-empty set of
+  further upgrades of one deployment (packages without an upgrade in the plan, rule 3 allowing the
+  set together with the deployment's upgrades, within `slots`, the deployment in window and not
+  frozen) closes an open exposure of that deployment; the policy's stop condition is exactly this.
+* **A16 — set tie-break.** Among the sets of the fewest upgrades that close the exposure,
+  the one with the fewest new slots, then the one whose sorted `(package, version)` list is
+  smallest (oldest versions first, packages in (ecosystem, package) order). Deterministic.
+* **A17 — planner limits (safety valve).** The set search is complete: iterative deepening on
+  the number of upgrades, versions that no requirement can tell apart tried once (the oldest), and
+  every node pruned by the requirement that it would break. If one `POST /plans` takes about 0.6 s
+  (`TIME_BUDGET` in `app/planner.py`; environment `PLAN_BUDGET` for experiments) or one set search
+  needs more than 20,000 nodes, the plan built so far is returned: it satisfies rules 1-3 and 5 but may
+  have fewer slots than rule 4 allows. This did not happen at the stage's maximum data volume with up to
+  six requirements per release (see below); it can with ten requirements per release and
+  thousands of slots (a few plans in 25 in the dense `plan_stress.py 10 1000` run).
+* **A18 — `as_of`.** An integer day written in decimal digits (the parser of `limit`:
+  no sign, no fraction, no spaces; leading zeros allowed), at least the floor (0 unless an import
+  set it) and at most the highest accepted day; anything else, or a repeated `as_of`, is
+  `422 validation_failed`, decided after the deployment-id `404`/`403` checks and after `limit`
+  and `after`. State at the end of day `d` is the state after the last accepted request with
+  `day` at most `d`. On `GET /deployments/{id}` the order is token, caller, deployment `404`,
+  then `as_of`. `/_test/reset` clears history.
+* **A19 — `exposures` records in export.** Closed and open exposures keep their opening and
+  closing days (a same-day open and close is a record with equal days and is never visible).
+  A stage-3 export also carries each deployment's initial criticality and windows and the floor.
 
 * **A1 — `POST /tokens` body.** `token` and `day` plus exactly one target: `team_id`
   (optionally with `"role":"team"`), `"feed": true`, `"scanner": true`, or `"role":"feed"` /
@@ -96,9 +155,8 @@ service.
 * **A8 — ranges.** Both `introduced` and `fixed` keys are required in every range (each may
   be `null`).
 
-## Limits observed (stage 2 maximum volume, local subprocess, one run)
+## Limits observed (stage 3 maximum volume, local subprocess, one run)
 
 Measured with `tests/loadtest.py` (300 deployments × 30 packages over four ecosystems, 3,000
-releases, 600 advisories, 20 yanks, ~43 freezes, 180 plans of 40 slots): slowest plan ≈ 0.08 s,
-`GET /exposures?limit=500` ≈ 0.003 s, export ≈ 0.5 s, import ≈ 1.7 s, every other request
-< 0.07 s.
+releases each requiring up to six other packages, 600 advisories, 20 yanks, ~43 freezes, 180
+plans of 40 slots): see the numbers recorded in the READY_FOR_REVIEW message of the revision.

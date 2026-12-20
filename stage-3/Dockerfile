@@ -1,4 +1,4 @@
-# Exposure stage 2 - Python standard library only, no runtime dependencies.
+# Exposure stage 3 - Python standard library only, no runtime dependencies.
 FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

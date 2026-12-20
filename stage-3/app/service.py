@@ -22,6 +22,7 @@ from .validate import (
 )
 
 ALL_CALLERS = ("ops", "feed", "scanner", "team")
+CACHED_READS = ("exposures", "summary", "get_deployment")
 
 
 class Refusal(Exception):
@@ -70,6 +71,7 @@ class Service(object):
         self.store = Store(data_dir)
         self.state = State()
         self.ready = False
+        self.rcache = {}        # (route, scope, ids, query) -> response text of a read; cleared on any change
 
     def load(self):
         doc, entries = self.store.load()
@@ -143,6 +145,18 @@ class Service(object):
             if kind not in roles:
                 raise Refusal(403, "forbidden", "caller may not make this call")
             ids = [unquote(g) for g in m.groups()]
+            if name in CACHED_READS:
+                key = (name, caller if kind == "team" else kind, tuple(ids), query)
+                hit = self.rcache.get(key)
+                if hit is not None:
+                    return hit
+                res = getattr(self, "_do_" + name)(st, caller, kind, ids, body, body_error,
+                                                   headers, query)
+                if res[0] == 200:
+                    if len(self.rcache) >= 256:
+                        self.rcache.clear()
+                    self.rcache[key] = res
+                return res
             return getattr(self, "_do_" + name)(st, caller, kind, ids, body, body_error,
                                                 headers, query)
 
@@ -172,6 +186,7 @@ class Service(object):
         with self.lock:
             self.store.write_snapshot(new.to_doc())
             self.state = new
+            self.rcache.clear()
         return 204, None
 
     def _import(self, body):
@@ -179,6 +194,7 @@ class Service(object):
         with self.lock:
             self.store.write_snapshot(new.to_doc())
             self.state = new
+            self.rcache.clear()
         return 204, None
 
     # ---------------------------------------------------------- mutation core
@@ -210,6 +226,8 @@ class Service(object):
             entry["hd"] = day
         self.store.append(entry)
         st.apply(entry)
+        if entry["t"] != "idem":
+            self.rcache.clear()
         return status, text
 
     @staticmethod
