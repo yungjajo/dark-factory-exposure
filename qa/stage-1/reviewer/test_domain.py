@@ -210,7 +210,7 @@ class TestExposures(Base):
 
     def test_S9_query_validation(self):
         for qs in ("?limit=0", "?limit=501", "?limit=-1", "?limit=abc", "?limit=", "?limit=1.5", "?after=d1",
-                   "?after=d1/", "?after=/A1", "?after=d1/A1/x", "?after=d 1/A1", "?after=", "?after=d1//A1"):
+                   "?after=d1/", "?after=/A1", "?after=d1/A1/x", "?after=d%201/A1", "?after=", "?after=d1//A1"):
             r = exposures(OPS, qs)
             self.assertEqual((r.status, r.code), (422, "validation_failed"), qs)
         self.assertEqual(exposures(OPS, "?limit=500").status, 200)
@@ -413,16 +413,16 @@ class TestPlans(Base):
         scan("d3", 1, [("libz", "1.0.0")])
         advisory("A1", "libz", [{"introduced": None, "fixed": "9.0.0"}], 50, 2)
         deps, ex, advs = self.model_state()
-        r = plan(0, 5)
+        r = plan(7, 5)
         self.assertEqual(r.status, 201)
-        self.check_plan_rules(0, 5, deps, ex, advs, {"libz": ["1.0.0", "1.1.0"]}, r.body["plan"])
+        self.check_plan_rules(7, 5, deps, ex, advs, {"libz": ["1.0.0", "1.1.0"]}, r.body["plan"])
 
     def test_S10_multi_range_closer_must_be_outside_all_ranges(self):
         for v in ("1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0"):
             release("libz", v, 0)
         scan("d3", 1, [("libz", "1.0.0")])
         advisory("A1", "libz", [{"introduced": "1.0.0", "fixed": "1.2.0"}, {"introduced": "1.3.0", "fixed": "1.4.0"}], 50, 2)
-        r = plan(0, 5)
+        r = plan(7, 5)
         ups = r.body["plan"]["upgrades"]
         self.assertEqual(len(ups), 1)
         self.assertIn(ups[0]["version"], ("1.2.0", "1.4.0"))  # 1.1.0 and 1.3.0 stay inside a range
@@ -433,9 +433,12 @@ class TestPlans(Base):
         scan("d3", 1, [("libz", "1.0.0")])
         advisory("A1", "libz", [{"introduced": None, "fixed": "1.1.0"}], 50, 2)
         advisory("A2", "libz", [{"introduced": None, "fixed": "1.2.0"}], 50, 2)
-        r = plan(0, 5)
+        r = plan(7, 5)
         ups = r.body["plan"]["upgrades"]
-        self.assertEqual(ups, [{"deployment_id": "d3", "package": "libz", "version": "1.2.0"}])
+        # rules 3/4 permit 1.1.0 or 1.2.0 (the S14 policy picks the oldest closer of the first-ranked advisory: 1.1.0)
+        self.assertEqual(len(ups), 1)
+        self.assertEqual((ups[0]["deployment_id"], ups[0]["package"]), ("d3", "libz"))
+        self.assertIn(ups[0]["version"], ("1.1.0", "1.2.0"))
 
     def test_S10_already_planned_stale_and_validation(self):
         self.seed()

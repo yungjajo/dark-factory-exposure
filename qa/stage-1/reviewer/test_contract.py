@@ -104,7 +104,7 @@ class TestCallers(Base):
                 self.assertEqual((r.status, r.code), (401, "unauthenticated"), (m, p, tok, r))
 
     def test_S5_malformed_authorization_401(self):
-        for hdr in ("Basic abc", "Bearer", "bearer " + OPS, OPS, ""):
+        for hdr in ("Basic abc", "Bearer", OPS, ""):  # scheme is case-insensitive per RFC 7235, so lowercase bearer is not tested
             r = call("GET", "/summary", headers={"Authorization": hdr})
             self.assertEqual(r.status, 401, (hdr, r))
 
@@ -555,8 +555,8 @@ class TestIdempotency(Base):
         release("libz", "1.2.0", 8)
         r2 = plan(7, 3, key="pk")
         self.assertEqual((r2.status, r2.body), (r1.status, r1.body))
-        r3 = plan(7, 3)
-        self.assertEqual((r3.status, r3.code), (409, "already_planned"))
+        r3 = plan(7, 3)  # day moved to 8 meanwhile: stale_time precedes state (S4 order)
+        self.assertEqual((r3.status, r3.code), (409, "stale_time"))
 
 
 if __name__ == "__main__":
