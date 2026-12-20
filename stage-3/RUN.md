@@ -34,6 +34,7 @@ python -B -m unittest discover -s tests -v      # stage-1/2 suites (API, version
                                                  # test_stage3.py: requires, via, rule 3/4 against a brute-force oracle, as_of, stage-2 import
 python -B tests/loadtest.py                      # section 2 maximum volume over HTTP (requires on every release, as_of reads, 50 readers)
 python -B tests/plan_stress.py [REQ] [SLOTS]     # planner timing at maximum volume, in process; prints how often the time valve fired
+                                                 # (INJECT=1 adds the spec's libz/api/worker example to three deployments)
 ORACLE_N=600 ORACLE_SEED=7 python -B -m unittest discover -s tests -p test_stage3.py -k random_small   # more oracle instances
 ```
 
@@ -116,12 +117,23 @@ Stage-1/2 assumptions A1-A11 below still hold. Stage 3 adds:
   remaining version of a forced package refuses) bounds what is still to come, so levels below
   the true size fail at once instead of enumerating the product of the clients' versions
   (libz plus 30 clients with 4 versions each, or libz <- clients <- apps <- tools chains of
-  12 packages per layer, plan in a few tens of milliseconds). If one `POST /plans` takes about 0.6 s
-  (`TIME_BUDGET` in `app/planner.py`; environment `PLAN_BUDGET` for experiments) the search stops
-  and the plan built so far is returned: it satisfies rules 1-3 and 5 but may have fewer slots than
-  rule 4 allows. This did not happen at the stage's maximum data volume with up to six
-  requirements per release (see below) on an idle machine; it does with ten requirements per release and
-  thousands of slots (`plan_stress.py 10 1000`).
+  12 packages per layer, plan in a few tens of milliseconds).
+  Time is shared out: a set search may use about its fair share of the time left (the time left
+  divided by the exposures still to be searched, at least 10 ms; `PLAN_SLICE_K`,
+  `PLAN_MIN_SLICE`), so one hard exposure cannot use up the time that the deployments after it
+  need; a search that is cut off is given up for that exposure only (its deployment may stay
+  short of rule 4) and the walk goes on. If one `POST /plans` takes about 0.6 s (`TIME_BUDGET` in
+  `app/planner.py`; environment `PLAN_BUDGET` for experiments) the search stops and the plan built
+  so far is returned: it satisfies rules 1-3 and 5 but may have fewer slots than rule 4 allows.
+  The walk itself is cheap: adding one upgrade to a valid set only checks what that upgrade
+  changes (`Plan.can_add`; `PLAN_CHECK=1` compares it and the refusals it remembers with the
+  plain statement of rule 3, as the tests do), an exposure refused for want of another package's
+  upgrade is looked at again only when that package is upgraded, what a deployment runs and the
+  candidate versions are kept from plan to plan until a scan or a release changes them, and an
+  exposure that no set of upgrades can close at all (found with nothing upgraded yet and slots to
+  spare, which then holds whatever the plan has taken) is not searched again until a scan or a
+  release changes something. At the stage's maximum volume the valve did not fire, also with ten
+  requirements per release and a thousand slots (see below).
 * **A18 — `as_of`.** An integer day written in decimal digits (the parser of `limit`:
   no sign, no fraction, no spaces; leading zeros allowed), at least the floor (0 unless an import
   set it) and at most the highest accepted day; anything else, or a repeated `as_of`, is
@@ -180,6 +192,9 @@ every other request < 0.13 s. With 50 client threads reading in a tight loop the
 ≈ 0.95 s (the clients share one Python process with the timer; a read costs ≈ 0.02 s of service time).
 `tests/memtest.py`: 300 deployments scanned on each of 180 days (54,000 scans of 30 packages) hold
 ≈ 560 MiB of state in process (stage 2 held ≈ 840 MiB for the same history).
-`tests/plan_stress.py 6 40` (in process, Python 3.12): mean plan 0.37 s, none stopped by the valve;
-`plan_stress.py 10 1000` (ten requirements per release, a thousand slots): about half of the 20
-plans are stopped by the valve.
+`tests/plan_stress.py` (in process, Python 3.12, the 300 × 30 × 3,000 × 600 fleet above; 30 plans
+carried out one after the other): `6 40` mean plan 0.17 s; `10 40` mean 0.20 s, slowest 0.32 s;
+`10 1000` (ten requirements per release, a thousand slots) mean 0.15 s, slowest 0.45 s; the valve
+did not fire in any of them (before: `10 1000` took 1.4 s without a valve and was cut off at
+0.6 s). `INJECT=1 python tests/plan_stress.py 10 1000` adds the spec's libz/api/worker example
+(low severity, so it comes last) to three deployments and prints the plans that contain it.

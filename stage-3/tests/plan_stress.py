@@ -62,6 +62,26 @@ def main():
         run = [{"ecosystem": p[0], "package": p[1], "version": rnd.choice(rel[p][:12])} for p in rnd.sample(pkgs, 30)]
         st, b = call("POST", "/deployments/%s/scans" % d["deployment_id"], "S", {"day": 1, "packages": run})
         assert st == 200, b
+    injected = []
+    if os.environ.get("INJECT"):
+        # the spec's libz/api/worker example on three deployments, with a low severity so that
+        # its exposure comes last in the walk (the verifier's valve_miss_inject probe)
+        full = [d["deployment_id"] for d in deps if len(d["windows"]) == 7][:3]
+        for tag, dep in zip("abc", full):
+            lib, api, wk = "x%slibz" % tag, "x%sapi" % tag, "x%sworker" % tag
+            for v in ("1.0.0", "1.1.0", "2.0.0"):
+                r_ = call("POST", "/releases", "F", {"package": lib, "version": v, "day": 1}); assert r_[0] == 201, r_
+            rq = lambda hi, lo: [{"package": lib, "range": {"introduced": lo, "fixed": hi}}]
+            for pk, v, r in ((api, "1.0.0", rq("1.1.0", None)), (wk, "1.0.0", rq("1.1.0", None)),
+                             (api, "2.0.0", rq(None, "1.1.0")), (wk, "2.0.0", rq("2.0.0", "1.1.0"))):
+                assert call("POST", "/releases", "F", {"package": pk, "version": v, "day": 1, "requires": r})[0] == 201
+            assert call("POST", "/advisories", "F", {"advisory_id": "X" + tag, "package": lib, "ranges": [
+                {"introduced": None, "fixed": "1.1.0"}], "severity": 1, "likelihood": 1, "day": 1})[0] == 201
+            cur = call("GET", "/deployments/" + dep, "O")[1]["deployment"]["packages"]
+            pk = [{"ecosystem": p["ecosystem"], "package": p["package"], "version": p["version"]} for p in cur]
+            pk += [{"ecosystem": "plain", "package": n, "version": "1.0.0"} for n in (lib, api, wk)]
+            assert call("POST", "/deployments/%s/scans" % dep, "S", {"day": 1, "packages": pk})[0] == 200
+            injected.append((dep, lib, api, wk))
     times = []
     for day in range(1, int(os.environ.get("DAYS", "60")) + 1):
         t0 = time.time()
@@ -77,6 +97,10 @@ def main():
         dt = time.time() - t0
         assert st == 201, b
         times.append((dt, day, len(b["plan"]["upgrades"])))
+        if injected:
+            got = {(u["deployment_id"], u["package"]): u["version"] for u in b["plan"]["upgrades"]}
+            print("day", day, "%.3f s" % dt, "injected examples found:", [
+                (d, got.get((d, lib)), got.get((d, api)), got.get((d, wk))) for d, lib, api, wk in injected], flush=True)
         by = {}
         for u in b["plan"]["upgrades"]:
             by.setdefault(u["deployment_id"], []).append(u)

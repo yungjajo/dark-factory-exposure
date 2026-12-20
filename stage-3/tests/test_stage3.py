@@ -317,6 +317,21 @@ class TestPlansRules(Case):
         self.scan("d1", [("libz", "1.0.0")], 1)
         self.assertEqual(self.plan(2, 1), [("d1", "libz", "1.1.0")])
 
+    def test_a_missing_set_is_not_remembered_across_scans_and_releases(self):
+        # api 2.0.0 also needs `ghost`, which d1 does not run: no set closes A1 ...
+        self.rel("libz", "1.0.0")
+        self.rel("libz", "1.1.0")
+        self.rel("ghost", "1.0.0")
+        self.rel("api", "1.0.0", [req("libz", None, "1.1.0")])
+        self.rel("api", "2.0.0", [req("libz", "1.1.0", None), req("ghost", "1.0.0", None)])
+        self.adv("A1", "libz", [rng(None, "1.1.0")])
+        self.scan("d1", [("libz", "1.0.0"), ("api", "1.0.0")], 1)
+        self.assertEqual(self.plan(2, 50), [])
+        self.assertEqual(self.plan(3, 50), [])           # (the second plan reuses the first one's answer)
+        # ... until a scan shows that d1 runs it
+        self.scan("d1", [("libz", "1.0.0"), ("api", "1.0.0"), ("ghost", "1.0.0")], 3)
+        self.assertEqual(self.plan(4, 50), [("d1", "api", "2.0.0"), ("d1", "libz", "1.1.0")])
+
     def test_set_prefers_fewest_upgrades(self):
         # two ways to close A1: {libz 1.1.0, api 2.0.0} or {libz 1.1.0, api 3.0.0, extra 2.0.0}
         for v in ("1.0.0", "1.1.0"):

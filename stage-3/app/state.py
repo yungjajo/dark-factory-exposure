@@ -167,6 +167,11 @@ class State(object):
         self.rel_sorted = {}       # (eco, package) -> sorted version keys
         self.rel_text = {}         # (eco, package) -> {version key: text as released}
         self.rel_gen = {}          # (eco, package) -> int, bumps on release and on yank
+        self.req_on = {}           # (eco, package) -> [(package, version key, lo, hi)] who requires it
+        self.bounds_cache = {}     # (eco, package) -> (rel_epoch, sorted ends of ranges set on it)
+        self.noset = {}            # (deployment, advisory, package) -> (rel_epoch, snap): no set can close it
+        self.rel_epoch = 0         # bumps on every release and yank (planner context cache)
+        self.dctx_cache = {}       # deployment id -> (rel_epoch, snap, planner context)
         self.rel_req = {}          # ((eco, package), version key) -> ((pkg, lo, hi), ...)
         self.req_pkgs = set()      # packages with at least one release that requires something
         self.yanked = set()        # ((eco, package), version key)
@@ -284,9 +289,12 @@ class State(object):
         bisect.insort(self.rel_sorted.setdefault(pkg, []), key)
         self.rel_text.setdefault(pkg, {})[key] = text
         self.rel_gen[pkg] = self.rel_gen.get(pkg, 0) + 1
+        self.rel_epoch += 1
         if req_in:
             self.rel_req[(pkg, key)] = req_in
             self.req_pkgs.add(pkg)
+            for (q, lo, hi) in req_in:
+                self.req_on.setdefault(q, []).append((pkg, key, lo, hi))
         self.releases_log.append({"ecosystem": pkg[0], "package": pkg[1], "version": text,
                                   "day": day, "requires": [dict(r) for r in req_out]})
 
@@ -296,6 +304,7 @@ class State(object):
     def _add_yank(self, pkg, key, day):
         self.yanked.add((pkg, key))
         self.rel_gen[pkg] = self.rel_gen.get(pkg, 0) + 1
+        self.rel_epoch += 1
         self.yanks_log.append({"ecosystem": pkg[0], "package": pkg[1],
                                "version": self.rel_text[pkg][key], "day": day})
 

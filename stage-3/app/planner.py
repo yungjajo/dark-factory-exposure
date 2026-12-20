@@ -19,7 +19,8 @@ The policy is the stage-3 "starting policy":
 That stop condition is rule 4.  The set search is complete (iterative deepening over the
 number of upgraded packages; versions of a package that no requirement can tell apart are
 tried once); it only gives up when a plan takes ~``TIME_BUDGET`` seconds (RUN.md, "Planner
-limits"), returning the plan built so far, which satisfies rules 1-3 and 5.
+limits"), returning the plan built so far, which satisfies rules 1-3 and 5.  A single set search
+may use only about its share of the time left, so that the exposures after it are searched too.
 """
 import bisect
 import heapq
@@ -28,10 +29,17 @@ import time
 from .state import weight
 
 TIME_BUDGET = float(__import__("os").environ.get("PLAN_BUDGET", "0.6"))        # seconds for one plan, then the plan so far is returned
+SLICE_K = float(__import__("os").environ.get("PLAN_SLICE_K", "1.0"))            # a set search may take this many times its fair share of the time left ...
+MIN_SLICE = float(__import__("os").environ.get("PLAN_MIN_SLICE", "0.01"))        # ... but never less than this many seconds
+CHECK = bool(__import__("os").environ.get("PLAN_CHECK"))   # tests: compare the shortcuts with the plain rule
 IMPROVE_NODES = 3000     # nodes a set search keeps looking for a better tie-break once it has a set
 
 
 class _Stop(Exception):
+    pass
+
+
+class _Slice(Exception):
     pass
 
 
@@ -108,12 +116,16 @@ class Plan(object):
         self.day = day
         self.slots = slots
         self.deadline = deadline
+        self.slice_deadline = deadline   # the time the set search under way may use up to
         self.E = {}             # deployment id -> {package: version key} the plan upgrades
         self.dver = {}          # deployment id -> number of upgrades added (cache key)
         self.shared = set()     # (package, version key) of the non-plain slots taken
         self.plain_taken = 0
         self.dctx = {}
-        self.invalid = set()    # (dep id, dver, package, version): rule 3 refuses it
+        self.bad = {}           # (dep id, package, version) -> package whose upgrade could change it
+        self.er = {}            # dep id -> {package: [(lo, hi)]}: what the plan's upgrades require
+        self.wait = ()          # packages whose upgrade could change the last failed attempt
+        self.waiting = {}       # (dep id, package) -> exposures to look at again when it is upgraded
         self.shared_by_pkg = {}  # package -> versions of it that have a slot
         self.ups = []
         self.new_shared = []
@@ -128,12 +140,32 @@ class Plan(object):
     def ctx(self, dep_id):
         c = self.dctx.get(dep_id)
         if c is None:
-            c = self.dctx[dep_id] = DepCtx(self.st, self.st.deployments[dep_id])
+            # what a deployment runs and the releases there are decide this, not the plan:
+            # it is kept from plan to plan until a scan or a release changes either
+            st = self.st
+            dep = st.deployments[dep_id]
+            snap = dep.snap()
+            ent = st.dctx_cache.get(dep_id)
+            if ent is not None and ent[0] == st.rel_epoch and ent[1] is snap:
+                c = ent[2]
+            else:
+                c = DepCtx(st, dep)
+                st.dctx_cache[dep_id] = (st.rel_epoch, snap, c)
+            self.dctx[dep_id] = c
         return c
 
     def add(self, dep_id, pkg, v):
         self.E.setdefault(dep_id, {})[pkg] = v
         self.dver[dep_id] = self.dver.get(dep_id, 0) + 1
+        reqs = self.st.rel_req.get((pkg, v))
+        if reqs:
+            er = self.er.setdefault(dep_id, {})
+            for (q, lo, hi) in reqs:
+                lst = er.get(q)
+                if lst is None:
+                    er[q] = [(lo, hi)]
+                else:
+                    lst.append((lo, hi))
         if pkg[0] == "plain":
             self.plain_taken += 1
         else:
@@ -152,7 +184,9 @@ class Plan(object):
     def valid(self, dc, X):
         """Rule 3's new sentence for the upgrades X (package -> version key) of one deployment:
         after they are carried out together every requirement of an upgraded package holds
-        and so does every requirement on an upgraded package."""
+        and so does every requirement on an upgraded package.  (The walk uses `can_add`, which
+        checks only what adding one more upgrade to a valid set changes; this is the plain
+        statement of the rule.)"""
         rr = self.st.rel_req
         R = dc.R
         for p, kp in X.items():
@@ -171,11 +205,37 @@ class Plan(object):
                     return False
         return True
 
+    def can_add(self, dc, dep_id, E, pkg, v):
+        """Is E + {pkg: v} valid, given that E is?  (None: yes.)  Otherwise the package
+        whose being upgraded could change the answer, or False when nothing can."""
+        R = dc.R
+        for (q, lo, hi) in self.st.rel_req.get((pkg, v), ()):
+            vq = E.get(q) if E else None
+            if vq is None:
+                vq = R.get(q)
+                if vq is None:
+                    return False
+                if not _in_range(vq, lo, hi):
+                    return q
+            elif not _in_range(vq, lo, hi):
+                return False
+        er = self.er.get(dep_id)
+        if er:
+            for (lo, hi) in er.get(pkg, ()):
+                if not _in_range(v, lo, hi):
+                    return False
+        for (p, lo, hi) in dc.rev.get(pkg, ()):
+            if (E is None or p not in E) and not _in_range(v, lo, hi):
+                return p
+        return None
+
     # ----------------------------------------------------------- single upgrade
     def attempt(self, c):
-        """The version the walk moves the exposure's package to, or None (passed over)."""
+        """The version the walk moves the exposure's package to, or None (passed over; then
+        `self.wait` holds the packages whose upgrade could make a later attempt succeed)."""
         dep_id, pkg, safe, i = c[1], c[3], c[4], c[5]
         E = self.E.get(dep_id)
+        self.wait = ()
         if E is not None and pkg in E:
             return None
         dc = self.ctx(dep_id)
@@ -183,52 +243,78 @@ class Plan(object):
         slots = self.slots
         nonplain = pkg[0] != "plain"
         shared = self.shared
-        dv = self.dver.get(dep_id, 0)
+        bad = self.bad
+        wait = None
         for j in range(i, len(safe)):
             v = safe[j]
             if taken >= slots and not (nonplain and (pkg, v) in shared):
                 continue
             if dc.simple:
                 return v
-            if (dep_id, dv, pkg, v) in self.invalid:
-                continue
-            X = dict(E) if E else {}
-            X[pkg] = v
-            if self.valid(dc, X):
+            k = (dep_id, pkg, v)
+            w = bad.get(k, None)
+            if w is not None:
+                # refused before: still so unless the package it hinged on is upgraded now
+                if w is False or E is None or w not in E:
+                    if CHECK:
+                        X = dict(E) if E else {}
+                        X[pkg] = v
+                        assert not self.valid(dc, X), ("stale refusal", k)
+                    if w is not False:
+                        if wait is None:
+                            wait = set()
+                        wait.add(w)
+                    continue
+            w = self.can_add(dc, dep_id, E, pkg, v)
+            if CHECK:
+                X = dict(E) if E else {}
+                X[pkg] = v
+                assert (w is None) == self.valid(dc, X), ("can_add differs from rule 3", k, w)
+            if w is None:
                 return v
-            self.invalid.add((dep_id, dv, pkg, v))
+            bad[k] = w
+            if w is not False:
+                if wait is None:
+                    wait = set()
+                wait.add(w)
+        if wait:
+            self.wait = wait
         return None
 
     # ------------------------------------------------------------------- sets
     def _set_context(self, dep_id, dc):
-        """Per deployment: candidate versions of every package it runs and the ranges that
-        requirements of its packages (every version they could move to) set on each package
-        (neither depends on the plan's upgrades)."""
+        """Per deployment: candidate versions of every package it runs (neither this nor
+        what is derived from it depends on the plan's upgrades)."""
         if dc.set_ver is not None:
             return
         st = self.st
-        rr = st.rel_req
         yanked = st.yanked
-        req_pkgs = st.req_pkgs
         cands = {}
-        reqs_on = {}
         for p, k in dc.R.items():
             vs = st.rel_sorted.get(p, ())
-            cs = [v for v in vs[bisect.bisect_right(vs, k):] if (p, v) not in yanked]
-            cands[p] = cs
-            if p in req_pkgs:
-                for key in [k] + cs:
-                    for (q, lo, hi) in rr.get((p, key), ()):
-                        lst = reqs_on.get(q)
-                        if lst is None:
-                            lst = reqs_on[q] = []
-                        lst.append(lo)
-                        lst.append(hi)
+            cands[p] = [v for v in vs[bisect.bisect_right(vs, k):] if (p, v) not in yanked]
         dc.cands = cands
-        dc.bounds = reqs_on          # package -> bounds (None among them), sorted on first use
+        dc.bounds = {}               # package -> sorted bounds of the ranges set on it (lazy)
         # the versions each running package can have in the end: what it runs or a newer one
         dc.dom = {p: [dc.R[p]] + cs for p, cs in cands.items()}
         dc.set_ver = True
+
+    def _bounds(self, dc, q):
+        """The ends of the ranges that releases set on `q`: versions of `q` between two
+        neighbouring ends are alike for every requirement.  (Kept for the state's releases,
+        not per deployment.)"""
+        st = self.st
+        ent = st.bounds_cache.get(q)
+        if ent is None or ent[0] != st.rel_epoch:
+            out = set()
+            for (_p, _key, lo, hi) in st.req_on.get(q, ()):
+                if lo is not None:
+                    out.add(lo)
+                if hi is not None:
+                    out.add(hi)
+            ent = st.bounds_cache[q] = (st.rel_epoch, tuple(sorted(out)))
+        dc.bounds[q] = ent[1]
+        return ent[1]
 
     def find_set(self, c):
         """The best set of further upgrades of the exposure's deployment that closes the
@@ -288,9 +374,9 @@ class Plan(object):
                 return r
             seen = set()
             r = []
-            b = bounds.get(p, ())
-            if type(b) is list:
-                b = bounds[p] = tuple(sorted(set(x for x in b if x is not None)))
+            b = bounds.get(p)
+            if b is None:
+                b = self._bounds(dc, p)
             for v in cands[p]:
                 reqs = rr.get((p, v), ())
                 ok = True
@@ -346,8 +432,10 @@ class Plan(object):
 
             def rec(assign, newslots):
                 nodes[0] += 1
-                if (nodes[0] & 15) == 0 and time.monotonic() > self.deadline:
-                    raise _Stop()
+                if (nodes[0] & 15) == 0:
+                    now = time.monotonic()
+                    if now > self.slice_deadline:
+                        raise _Stop() if now > self.deadline else _Slice()
                 if best[0] is not None:
                     after[0] += 1
                     if after[0] > IMPROVE_NODES:
@@ -460,12 +548,25 @@ class Plan(object):
                 if best[0] is not None:
                     return best[0][1], blockers
                 if not hit[0]:
+                    if not E and not blockers and budget >= len(free):
+                        # no set of upgrades closes it even with nothing upgraded yet and
+                        # slots to spare; with upgrades already in the plan there is none
+                        # either (they would be part of a set that closes it), so no later
+                        # plan looks again while the deployment's scan and the releases stay
+                        st.noset[(dep_id, adv.id, pkg)] = (st.rel_epoch, st.deployments[dep_id].snap())
                     return None, blockers
         except _Enough:
             return best[0][1], blockers
-        except _Stop:
-            return False, blockers
+        except (_Stop, _Slice):
+            # out of time: a set found so far is as good a plan step as any (it is valid)
+            return (best[0][1] if best[0] is not None else False), blockers
         return None, blockers
+
+    def _search_suffix(self, cands):
+        out = [0] * (len(cands) + 1)
+        for i in range(len(cands) - 1, -1, -1):
+            out[i] = out[i + 1] + (0 if self.ctx(cands[i][1]).simple else 1)
+        return out
 
     # -------------------------------------------------------------------- run
     def run(self, cands):
@@ -484,6 +585,8 @@ class Plan(object):
         spend = []
         squeued = set()
         blocked_by = {}         # package -> exposures whose set search could not afford it
+        waiting = self.waiting  # (deployment, package) -> exposures refused for want of its upgrade
+        suffix = None           # suffix[i]: exposures from i on whose deployment a set search can help
         while True:
             while True:
                 self.check_time()
@@ -497,11 +600,18 @@ class Plan(object):
                     break
                 c = cands[i]
                 v = self.attempt(c)
-                if v is None:
-                    continue
                 dep_id = c[1]
+                if v is None:
+                    for w in self.wait:
+                        lst = waiting.get((dep_id, w))
+                        if lst is None:
+                            waiting[(dep_id, w)] = [i]
+                        else:
+                            lst.append(i)
+                    continue
                 self.add(dep_id, c[3], v)
-                for j in by_dep[dep_id]:
+                # only an exposure that was refused for want of this package is looked at again
+                for j in waiting.pop((dep_id, c[3]), ()):
                     if j < frontier and j != i and j not in queued:
                         queued.add(j)
                         heapq.heappush(pending, j)
@@ -532,7 +642,18 @@ class Plan(object):
                     if pkg[0] != "plain":
                         blocked_by.setdefault(pkg, set()).add(i)
                     continue
+                ent = self.st.noset.get((dep_id, c[2].id, pkg))
+                if ent is not None and ent[0] == self.st.rel_epoch and ent[1] is self.st.deployments[dep_id].snap():
+                    continue
                 STATS["set_searches"] += 1
+                if suffix is None:
+                    suffix = self._search_suffix(cands)
+                # each search may use a few times its share of the time that is left, so
+                # that one hard exposure cannot use up the time the later deployments need
+                now = time.monotonic()
+                left = suffix[sfront] + len(spend) + 1
+                self.slice_deadline = min(self.deadline, now + max(
+                    MIN_SLICE, SLICE_K * (self.deadline - now) / left))
                 found, blockers = self.find_set(c)
                 if found is None:
                     for p in blockers:
@@ -545,11 +666,13 @@ class Plan(object):
                 del self.new_shared[:]
                 for p, v in sorted(found.items()):
                     self.add(dep_id, p, v)
+                for p in found:
+                    for j in waiting.pop((dep_id, p), ()):
+                        if j < frontier and j not in queued:
+                            queued.add(j)
+                            heapq.heappush(pending, j)
                 for j in by_dep[dep_id]:
-                    # the walk and the search look at the deployment's exposures again
-                    if j < frontier and j not in queued:
-                        queued.add(j)
-                        heapq.heappush(pending, j)
+                    # the search looks at the deployment's exposures again
                     if j < sfront and j not in squeued:
                         squeued.add(j)
                         heapq.heappush(spend, j)
