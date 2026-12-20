@@ -28,10 +28,14 @@ import time
 from .state import weight
 
 TIME_BUDGET = float(__import__("os").environ.get("PLAN_BUDGET", "0.6"))        # seconds for one plan, then the plan so far is returned
-SEARCH_NODES = 20000     # nodes of one set search before it is given up (safety valve)
+IMPROVE_NODES = 3000     # nodes a set search keeps looking for a better tie-break once it has a set
 
 
 class _Stop(Exception):
+    pass
+
+
+class _Enough(Exception):
     pass
 
 
@@ -305,6 +309,7 @@ class Plan(object):
             return out
 
         nodes = [0]
+        after = [0]
         free = [p for p in R if p not in E]
         best = [None]
         hit = [False]
@@ -314,8 +319,12 @@ class Plan(object):
 
             def rec(assign, newslots):
                 nodes[0] += 1
-                if nodes[0] > SEARCH_NODES or (nodes[0] & 63) == 0 and time.monotonic() > self.deadline:
+                if (nodes[0] & 15) == 0 and time.monotonic() > self.deadline:
                     raise _Stop()
+                if best[0] is not None:
+                    after[0] += 1
+                    if after[0] > IMPROVE_NODES:
+                        raise _Enough()
                 ident = frozenset(assign.items())
                 if ident in seen_sets:
                     return
@@ -331,9 +340,14 @@ class Plan(object):
                 if len(assign) >= k:
                     hit[0] = True
                     return
-                # repair the violation with the fewest ways out
+                # Every violation is repaired by changing one of its two packages, to a version
+                # that no requirement refuses.  Violations whose possible repairs share no
+                # package need a change each: that bounds what is still to come, and a
+                # requirement that leaves one way out is followed without branching.
                 choice = None
-                for (p, q, lo, hi) in viol:
+                used = set()
+                more = 0
+                for (p, q, lo, hi) in sorted(viol, key=lambda t: t[:2]):
                     opts = []
                     if q in R and q not in E and q not in assign:
                         for (v, _reqs, cst) in reps(q):
@@ -342,10 +356,18 @@ class Plan(object):
                     if p not in E and p not in assign:
                         for (v, _reqs, cst) in reps(p):
                             opts.append((p, v, cst))
+                    if not opts:
+                        return
+                    who = {o[0] for o in opts}
+                    if used.isdisjoint(who):
+                        used |= who
+                        more += 1
                     if choice is None or len(opts) < len(choice):
                         choice = opts
-                        if not opts:
-                            break
+                if len(assign) + more > k:
+                    hit[0] = True
+                    return
+                choice.sort(key=lambda o: (o[2], o[0], o[1]))
                 for (p, v, cst) in choice:
                     if newslots + cst > budget:
                         if p[0] != "plain":
@@ -377,6 +399,8 @@ class Plan(object):
                     return best[0][1], blockers
                 if not hit[0]:
                     return None, blockers
+        except _Enough:
+            return best[0][1], blockers
         except _Stop:
             return False, blockers
         return None, blockers

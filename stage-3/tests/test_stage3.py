@@ -333,6 +333,44 @@ class TestPlansRules(Case):
         self.assertEqual(st, 201, b)
         self.assertEqual(self.plan(2, 9), [])
 
+    def clients_instance(self, n, variants):
+        """The reviewer's scale case: libz plus n clients, each of whose installed release
+        refuses the fixed libz and each of whose newer releases accepts it."""
+        self.rel("libz", "1.0.0")
+        self.rel("libz", "1.1.0")
+        self.adv("A1", "libz", [rng(None, "1.1.0")])
+        names = ["c%02d" % i for i in range(n)]
+        for c in names:
+            self.rel(c, "1.0.0", [req("libz", None, "1.1.0")])
+            for j in range(variants):
+                hi = None if j % 2 == 0 else "3.0.0"
+                self.rel(c, "2.%d.0" % j, [req("libz", "1.1.0", hi)])
+        self.scan("d1", [("libz", "1.0.0")] + [(c, "1.0.0") for c in names], 1)
+        return names
+
+    def test_set_search_scales_with_the_number_of_clients(self):
+        for n, variants in ((20, 2), (20, 3), (30, 4)):
+            self.s.reset(deployments=[
+                {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 1, 2, 3, 4, 5, 6]}])
+            names = self.clients_instance(n, variants)
+            t0 = time.time()
+            got = self.plan(7, 1000)
+            took = time.time() - t0
+            self.assertEqual(got, sorted([("d1", "libz", "1.1.0")] + [("d1", c, "2.0.0") for c in names]),
+                             (n, variants))
+            self.assertLess(took, 1.0, (n, variants, took))
+
+    def test_set_search_with_a_dead_end_client_still_finishes(self):
+        # one client has no release that accepts the fixed libz: no set exists, the plan is empty
+        self.s.reset(deployments=[
+            {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 1, 2, 3, 4, 5, 6]}])
+        names = self.clients_instance(25, 3)
+        self.rel("stuck", "1.0.0", [req("libz", None, "1.1.0")], day=1)
+        self.scan("d1", [("libz", "1.0.0"), ("stuck", "1.0.0")] + [(c, "1.0.0") for c in names], 2)
+        t0 = time.time()
+        self.assertEqual(self.plan(7, 1000), [])
+        self.assertLess(time.time() - t0, 1.0)
+
     def test_shared_slots_count_in_sets(self):
         # wren upgrades of one package to one version share a slot, also across deployments
         for v in ("1.0.0", "1.1.0"):

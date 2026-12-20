@@ -100,15 +100,24 @@ Stage-1/2 assumptions A1-A11 below still hold. Stage 3 adds:
   frozen) closes an open exposure of that deployment; the policy's stop condition is exactly this.
 * **A16 — set tie-break.** Among the sets of the fewest upgrades that close the exposure,
   the one with the fewest new slots, then the one whose sorted `(package, version)` list is
-  smallest (oldest versions first, packages in (ecosystem, package) order). Deterministic.
-* **A17 — planner limits (safety valve).** The set search is complete: iterative deepening on
-  the number of upgrades, versions that no requirement can tell apart tried once (the oldest), and
-  every node pruned by the requirement that it would break. If one `POST /plans` takes about 0.6 s
-  (`TIME_BUDGET` in `app/planner.py`; environment `PLAN_BUDGET` for experiments) or one set search
-  needs more than 20,000 nodes, the plan built so far is returned: it satisfies rules 1-3 and 5 but may
-  have fewer slots than rule 4 allows. This did not happen at the stage's maximum data volume with up to
-  six requirements per release (see below); it can with ten requirements per release and
-  thousands of slots (a few plans in 25 in the dense `plan_stress.py 10 1000` run).
+  smallest (oldest versions first, packages in (ecosystem, package) order). Deterministic. The
+  search tries the cheapest, oldest repairs first and, once it has a set, looks at the next
+  3,000 search nodes for a better one (`IMPROVE_NODES`); when a search is larger than that, the
+  tie-break is "the best of the first sets in search order" (the number of upgrades is always the
+  minimum). Sets that are the only one of their size are unaffected.
+* **A17 — planner limits (safety valve).** The set search is complete and its only way to give
+  up is time. It deepens over the number of upgrades `k`; at every node each violated requirement
+  must be repaired by changing one of its two packages (the one not yet changed, to a version that
+  no requirement refuses; versions that no requirement can tell apart are tried once, the oldest);
+  a requirement with one way out is followed without branching, and the number of violations
+  whose repairs share no package bounds what is still to come, so levels below the true size
+  fail at once instead of enumerating the product of the clients' versions (libz plus 30
+  clients with 4 versions each plans in a few tens of milliseconds). If one `POST /plans` takes about 0.6 s
+  (`TIME_BUDGET` in `app/planner.py`; environment `PLAN_BUDGET` for experiments) the search stops
+  and the plan built so far is returned: it satisfies rules 1-3 and 5 but may have fewer slots than
+  rule 4 allows. This did not happen at the stage's maximum data volume with up to six
+  requirements per release (see below) on an idle machine; it does with ten requirements per release and
+  thousands of slots (`plan_stress.py 10 1000`).
 * **A18 — `as_of`.** An integer day written in decimal digits (the parser of `limit`:
   no sign, no fraction, no spaces; leading zeros allowed), at least the floor (0 unless an import
   set it) and at most the highest accepted day; anything else, or a repeated `as_of`, is
