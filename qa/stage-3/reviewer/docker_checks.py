@@ -318,6 +318,10 @@ def perf():
 
 try:
     main()
+except BaseException as exc:  # an exception must never turn into a green exit code
+    import traceback
+    traceback.print_exc()
+    FAILS.append(f"exception: {exc!r}")
 finally:
     print("FAILS:", FAILS)
     sys.exit(1 if FAILS else 0)
