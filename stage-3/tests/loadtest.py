@@ -49,8 +49,8 @@ def main():
     n = 0
 
     def rel_worker(chunk):
-        for (e, p), v in chunk:
-            r = timed("release", lambda: s.call("POST", "/releases", {"ecosystem": e, "package": p, "version": v, "day": 0}, token="F", key="r-%s-%s" % (p, v)))
+        for (e, p), v, rq in chunk:
+            r = timed("release", lambda: s.call("POST", "/releases", {"ecosystem": e, "package": p, "version": v, "day": 0, "requires": rq}, token="F", key="r-%s-%s" % (p, v)))
             assert r[0] == 201, r
 
     items = []
@@ -58,7 +58,20 @@ def main():
         for k in range(30):
             v = fmt[p[0]] % (k // 10, k % 10)
             rel[p].append(v)
-            items.append((p, v))
+    # each release requires up to REQ other packages of its ecosystem (ranges that really bite)
+    REQ = int(__import__("os").environ.get("REQ", "6"))
+    for p in pkgs:
+        same = [q for q in pkgs if q[0] == p[0] and q != p]
+        for k in range(30):
+            rq = []
+            for q in rnd.sample(same, rnd.randint(0, REQ)):
+                lo = rnd.choice([None, rel[q][rnd.randint(0, 8)]])
+                hi = rnd.choice([None, rel[q][rnd.randint(14, 29)]])
+                if lo is not None and hi is not None and rel[q].index(lo) >= rel[q].index(hi):
+                    hi = None
+                rq.append({"package": q[1], "range": {"introduced": lo, "fixed": hi}})
+            items.append((p, rel[p][k], rq))
+    items = [((p[0], p[1]), v, rq) for p, v, rq in items]
     chunks = [items[i::8] for i in range(8)]
     ts = [threading.Thread(target=rel_worker, args=(c,)) for c in chunks]
     [t.start() for t in ts]
@@ -100,6 +113,28 @@ def main():
                 {"ecosystem": k[0], "package": k[1], "version": v} for k, v in sorted(m.items())]}, token="S", key="s-%s-%d" % (dep, day)))
         if day % 30 == 0:
             print("day", day, "summary", s.call("GET", "/summary", token="O")[1])
+    # reading the past and the new fields, one at a time and 50 in flight
+    for day in (0, 1, 7, 45, 90, 179):
+        timed("as_of exposures", lambda: s.call("GET", "/exposures?limit=500&as_of=%d" % day, token="O"))
+        timed("as_of summary", lambda: s.call("GET", "/summary?as_of=%d" % day, token="O"))
+        timed("as_of deployment", lambda: s.call("GET", "/deployments/d007?as_of=%d" % day, token="O"))
+    page = s.call("GET", "/exposures?limit=500", token="O")[1]
+    print("exposures page", len(page["exposures"]), "with via", sum(1 for e in page["exposures"] if e["via"]))
+    errors = []
+
+    def reader(i):
+        try:
+            for j in range(6):
+                d = (i * 7 + j * 31) % 180
+                timed("conc as_of exposures", lambda: s.call("GET", "/exposures?limit=500&as_of=%d" % d, token="O"))
+                timed("conc summary", lambda: s.call("GET", "/summary?as_of=%d" % d, token="O"))
+                timed("conc exposures", lambda: s.call("GET", "/exposures?limit=500", token="O"))
+        except Exception as exc:  # noqa
+            errors.append(exc)
+    ts = [threading.Thread(target=reader, args=(i,)) for i in range(50)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errors, errors
     t = time.time()
     r = timed("export", lambda: s.call("GET", "/_test/export"))
     print("export %.2fs" % (time.time() - t))

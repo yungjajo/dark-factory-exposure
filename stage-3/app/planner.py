@@ -22,16 +22,20 @@ tried once); it only gives up when a plan takes ~``TIME_BUDGET`` seconds (RUN.md
 limits"), returning the plan built so far, which satisfies rules 1-3 and 5.
 """
 import bisect
+import heapq
 import time
 
 from .state import weight
 
-TIME_BUDGET = 0.6        # seconds for one plan, then the plan so far is returned
+TIME_BUDGET = float(__import__("os").environ.get("PLAN_BUDGET", "0.6"))        # seconds for one plan, then the plan so far is returned
 SEARCH_NODES = 20000     # nodes of one set search before it is given up (safety valve)
 
 
 class _Stop(Exception):
     pass
+
+
+STATS = {"plans": 0, "valve": 0, "sets": 0, "set_searches": 0, "search_nodes_gave_up": 0}
 
 
 def safe_versions(st, adv):
@@ -104,8 +108,9 @@ class Plan(object):
         self.plain_taken = 0
         self.dctx = {}
         self.invalid = set()    # (dep id, dver, package, version): rule 3 refuses it
-        self.set_fail = {}      # (dep id, dver, package, advisory id) -> slot state when it failed
+        self.shared_by_pkg = {}  # package -> versions of it that have a slot
         self.ups = []
+        self.new_shared = []
 
     # ------------------------------------------------------------------ slots
     def taken(self):
@@ -126,7 +131,10 @@ class Plan(object):
         if pkg[0] == "plain":
             self.plain_taken += 1
         else:
-            self.shared.add((pkg, v))
+            if (pkg, v) not in self.shared:
+                self.shared.add((pkg, v))
+                self.shared_by_pkg.setdefault(pkg, set()).add(v)
+                self.new_shared.append(pkg)
         self.ups.append({"deployment_id": dep_id, "ecosystem": pkg[0], "package": pkg[1],
                          "version": self.st.rel_text[pkg][v]})
 
@@ -187,10 +195,9 @@ class Plan(object):
 
     # ------------------------------------------------------------------- sets
     def _set_context(self, dep_id, dc):
-        """Per deployment and plan state: candidate versions of every package it runs and the
-        bounds that tell versions apart."""
-        dv = self.dver.get(dep_id, 0)
-        if dc.set_ver == dv:
+        """Per deployment: candidate versions of every package it runs and the bounds that tell
+        versions apart (neither depends on the plan's upgrades)."""
+        if dc.set_ver is not None:
             return
         st = self.st
         rr = st.rel_req
@@ -211,21 +218,25 @@ class Plan(object):
                         b.add(hi)
         dc.cands = cands
         dc.bounds = {q: sorted(b) for q, b in bounds.items()}
-        dc.set_ver = dv
+        dc.set_ver = True
 
     def find_set(self, c):
         """The best set of further upgrades of the exposure's deployment that closes the
         exposure and that rule 3 allows together with the plan's upgrades (and the slots),
         as {package: version key}; None when there is none; False when the search was
-        given up."""
+        given up.  The second result is the set of non-plain packages whose getting a slot
+        (making an upgrade of them free) could change a None."""
         dep_id, adv, pkg, safe = c[1], c[2], c[3], c[4]
         dc = self.ctx(dep_id)
         E = self.E.get(dep_id) or {}
+        blockers = set()
         if pkg in E:
-            return None
+            return None, blockers
         budget = self.slots - self.taken()
-        if budget < 0:
-            return None
+        if budget <= 0:
+            # only upgrades that join slots already taken fit
+            if pkg[0] == "plain" or pkg not in self.shared_by_pkg:
+                return None, ({pkg} if pkg[0] != "plain" else blockers)
         self._set_context(dep_id, dc)
         st = self.st
         rr = st.rel_req
@@ -333,6 +344,8 @@ class Plan(object):
                             break
                 for (p, v, cst) in choice:
                     if newslots + cst > budget:
+                        if p[0] != "plain":
+                            blockers.add(p)
                         continue
                     assign[p] = v
                     try:
@@ -341,24 +354,28 @@ class Plan(object):
                         del assign[p]
 
             for (v, _reqs, cst) in reps(pkg):
-                if adv.contains(v) or cst > budget:
+                if adv.contains(v):
+                    continue
+                if cst > budget:
+                    if pkg[0] != "plain":
+                        blockers.add(pkg)
                     continue
                 rec({pkg: v}, cst)
 
         # the exposure's package must have at least one version that closes it
         if pkg not in R or not any(not adv.contains(v) for v in cands[pkg]):
-            return None
+            return None, blockers
         try:
             for k in range(1, len(free) + 1):
                 hit[0] = False
                 search(k)
                 if best[0] is not None:
-                    return best[0][1]
+                    return best[0][1], blockers
                 if not hit[0]:
-                    return None
+                    return None, blockers
         except _Stop:
-            return False
-        return None
+            return False, blockers
+        return None, blockers
 
     # -------------------------------------------------------------------- run
     def run(self, cands):
@@ -366,49 +383,88 @@ class Plan(object):
         by_dep = {}
         for idx, c in enumerate(cands):
             by_dep.setdefault(c[1], []).append(idx)
+        # The walk takes the first exposure of the list that can be added now, adds it and walks
+        # again.  Exposures before it stay passed over: the slots only fill up and only a
+        # deployment's own upgrades change what rule 3 allows it, so after an addition only the
+        # deployment's own exposures are looked at again.
+        frontier = 0            # every exposure before it has been looked at since it last changed
+        pending = []            # (heap) earlier exposures to look at again
+        queued = set()
+        sfront = 0              # the same for the search for sets
+        spend = []
+        squeued = set()
+        blocked_by = {}         # package -> exposures whose set search could not afford it
         while True:
-            i = 0
-            while i < n:
+            while True:
                 self.check_time()
+                if pending and pending[0] < frontier:
+                    i = heapq.heappop(pending)
+                    queued.discard(i)
+                elif frontier < n:
+                    i = frontier
+                    frontier += 1
+                else:
+                    break
                 c = cands[i]
                 v = self.attempt(c)
                 if v is None:
-                    i += 1
                     continue
                 dep_id = c[1]
                 self.add(dep_id, c[3], v)
-                # earlier exposures of other deployments stay passed over: slots only fill up
-                # and only a deployment's own upgrades change what rule 3 allows it
-                earlier = [j for j in by_dep[dep_id] if j < i]
-                i = min(earlier) if earlier else i + 1
-            # a full walk adds nothing: the first exposure that a set of upgrades would close
-            progressed = False
-            for c in cands:
+                for j in by_dep[dep_id]:
+                    if j < frontier and j != i and j not in queued:
+                        queued.add(j)
+                        heapq.heappush(pending, j)
+            # a full walk adds nothing: the first exposure that a set of upgrades would close.
+            # What was found out about an earlier exposure stays true until a deployment's own
+            # upgrades change, or a package that a failed search could not afford gets a slot.
+            found_any = False
+            while True:
                 self.check_time()
-                dep_id, adv, pkg = c[1], c[2], c[3]
+                if spend and spend[0] < sfront:
+                    i = heapq.heappop(spend)
+                    squeued.discard(i)
+                elif sfront < n:
+                    i = sfront
+                    sfront += 1
+                else:
+                    break
+                c = cands[i]
+                dep_id, pkg = c[1], c[3]
                 E = self.E.get(dep_id)
                 if E is not None and pkg in E:
                     continue
-                dc = self.ctx(dep_id)
-                if dc.simple:
+                if self.ctx(dep_id).simple:
                     continue            # a set can only be one upgrade: the walk tried it
-                fkey = (dep_id, self.dver.get(dep_id, 0), pkg, adv.id)
-                state = (self.plain_taken, len(self.shared))
-                if self.set_fail.get(fkey) in (state, "dead"):
-                    continue
-                found = self.find_set(c)
+                STATS["set_searches"] += 1
+                found, blockers = self.find_set(c)
                 if found is None:
-                    # a budget that cannot bind (a slot for every package) makes a failure final
-                    self.set_fail[fkey] = "dead" if self.slots - self.taken() >= len(dc.R) else state
+                    for p in blockers:
+                        blocked_by.setdefault(p, set()).add(i)
                     continue
                 if found is False:
-                    self.set_fail[fkey] = state
+                    STATS["search_nodes_gave_up"] += 1
                     continue
+                STATS["sets"] += 1
+                del self.new_shared[:]
                 for p, v in sorted(found.items()):
                     self.add(dep_id, p, v)
-                progressed = True
+                for j in by_dep[dep_id]:
+                    # the walk and the search look at the deployment's exposures again
+                    if j < frontier and j not in queued:
+                        queued.add(j)
+                        heapq.heappush(pending, j)
+                    if j < sfront and j not in squeued:
+                        squeued.add(j)
+                        heapq.heappush(spend, j)
+                for p in self.new_shared:
+                    for j in blocked_by.pop(p, ()):
+                        if j < sfront and j not in squeued:
+                            squeued.add(j)
+                            heapq.heappush(spend, j)
+                found_any = True
                 break
-            if not progressed:
+            if not found_any:
                 return
 
 
@@ -420,10 +476,11 @@ def make_plan(st, day, slots):
                       safe, i))
     cands.sort(key=lambda c: (c[0], c[1], c[2].id))
     plan = Plan(st, day, slots, deadline)
+    STATS["plans"] += 1
     try:
         plan.run(cands)
     except _Stop:
-        pass
+        STATS["valve"] += 1
     ups = plan.ups
     ups.sort(key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"]))
     return ups

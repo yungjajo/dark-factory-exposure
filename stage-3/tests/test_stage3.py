@@ -544,9 +544,9 @@ class TestPlanOracle(Case):
             for d in ("d1", "d2", "d3")])
 
     def test_random_small_fleets_against_the_brute_force_policy(self):
-        rnd = random.Random(20260301)
+        rnd = random.Random(int(os.environ.get("ORACLE_SEED", "20260301")))
         checked = nonempty = sets_used = 0
-        for n in range(80):
+        for n in range(int(os.environ.get("ORACLE_N", "80"))):
             fl = Fleet(rnd)
             self.s.reset(deployments=[
                 {"deployment_id": d, "team_id": "t1", "criticality": info["crit"],
@@ -572,8 +572,9 @@ class TestPlanOracle(Case):
             checked += 1
             nonempty += any(got.values())
             sets_used += any(len(u) > 1 for u in got.values())
-        self.assertGreater(nonempty, 15)
-        self.assertGreater(sets_used, 3)
+        if "ORACLE_N" not in os.environ:
+            self.assertGreater(nonempty, 15)
+            self.assertGreater(sets_used, 3)
 
 
 # --------------------------------------------------------------------------------------
