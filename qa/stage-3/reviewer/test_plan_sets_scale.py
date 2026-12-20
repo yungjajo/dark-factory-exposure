@@ -101,3 +101,65 @@ class TestLayeredSet(unittest.TestCase):
         dt = time.time() - t
         self.assertEqual((r.status, r.body["plan"]["upgrades"]), (201, []))
         self.assertLess(dt, 1.0, dt)
+
+
+class TestPlantedChains(unittest.TestCase):
+    """Random layered dependency graphs with a planted closing set (every package of layers 1..depth must move together
+    with libz).  Up to 30 packages, 2-4 versions of each, shared dependants (diamonds), slots 1000: the plan must close the
+    exposure (libz 1.1.0) and satisfy rule 3 (checked with the model), each answer under 1 s."""
+
+    def build(self, rnd, depth, width, variants):
+        from model3 import World, d6_plan
+        deps = [{"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": list(range(7))}]
+        reset(base_reset(deployments=deps))
+        w = World(deps)
+
+        def rel_(p, v, rq):
+            assert release(p, v, 0, requires=rq).status == 201
+            w.release("plain", p, v, 0, rq)
+        for v in ("1.0.0", "1.1.0"):
+            rel_("libz", v, [])
+        layers = [["libz"]]
+        run = [("plain", "libz", "1.0.0")]
+        bounds = ["9.0.0", "8.0.0", "7.0.0", None]
+        for d in range(1, depth + 1):
+            cur = []
+            for k in range(width):
+                p = f"l{d}p{k}"
+                below = rnd.sample(layers[-1], min(len(layers[-1]), rnd.randint(1, 2)))
+                lo_old = "1.1.0" if d == 1 else "2.0.0"
+                rel_(p, "1.0.0", [req(q, None, lo_old) for q in below])
+                for j in range(variants):
+                    rel_(p, f"2.{j}.0", [req(q, lo_old, bounds[(j + rnd.randint(0, 3)) % 4]) for q in below])
+                cur.append(p)
+                run.append(("plain", p, "1.0.0"))
+            layers.append(cur)
+        assert advisory("A1", "libz", [{"introduced": None, "fixed": "1.1.0"}], 80, 1).status == 201
+        assert scan("d1", 2, run).status == 200
+        w.advisory("A1", "plain", "libz", [{"introduced": None, "fixed": "1.1.0"}], 80, 1)
+        w.scan("d1", 2, run)
+        return w, len(run)
+
+    def test_planted(self):
+        import random
+        from model3 import d6_plan
+        n = int(os.environ.get("PLANTED", "12"))
+        day = 7
+        for seed in range(1, n + 1):
+            rnd = random.Random(seed)
+            depth, width, variants = rnd.choice([(2, 4, 3), (3, 3, 2), (3, 4, 3), (4, 3, 2), (2, 7, 3), (5, 2, 3), (3, 6, 2)])
+            with self.subTest(seed=seed, depth=depth, width=width, variants=variants):
+                w, total = self.build(rnd, depth, width, variants)
+                t = time.time()
+                r = plan(day, 1000)
+                dt = time.time() - t
+                day += 7
+                self.assertEqual(r.status, 201, r)
+                self.assertLess(dt, 1.0, dt)
+                pm = {}
+                for u in r.body["plan"]["upgrades"]:
+                    pm.setdefault(u["deployment_id"], {})[(u["ecosystem"], u["package"])] = u["version"]
+                self.assertTrue(d6_plan(w, pm, day - 7, 1000), ("rule 3", seed))
+                ups = {u["package"]: u["version"] for u in r.body["plan"]["upgrades"]}
+                self.assertEqual(ups.get("libz"), "1.1.0", (seed, total, "packages", round(dt, 2), "s: rule 4, a closing set exists"))
+                self.assertEqual(len(ups), total, (seed, "every package of the planted set moves"))
