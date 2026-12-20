@@ -73,7 +73,7 @@ class Model(object):
             pkg = self.advs[a]["package"]
             if (d, pkg) not in out:
                 out[(d, pkg)] = v
-        return sorted(({"deployment_id": d, "package": p, "version": v} for (d, p), v in out.items()),
+        return sorted(({"deployment_id": d, "ecosystem": "plain", "package": p, "version": v} for (d, p), v in out.items()),
                       key=lambda u: (u["deployment_id"], u["package"]))
 
     def closers(self, day):
@@ -170,7 +170,7 @@ class TestPlans(unittest.TestCase):
             # nothing about the fleet changed (rule 1)
             for d, dep in m.deps.items():
                 got = self.s.get("ops", "/deployments/" + d)[1]["deployment"]["packages"]
-                self.assertEqual(got, [{"package": p, "version": v} for p, v in sorted(dep["pk"].items())])
+                self.assertEqual(got, [{"ecosystem": "plain", "package": p, "version": v} for p, v in sorted(dep["pk"].items())])
             self.assertEqual(self.s.get("ops", "/summary")[1]["day"], day)
 
     def test_already_planned_window_and_order(self):
@@ -181,7 +181,7 @@ class TestPlans(unittest.TestCase):
         self.s.scan("d1", [("p", "1.0.0")], 1)   # windows [0, 3]
         self.s.scan("d2", [("p", "1.0.0")], 1)   # windows [1]
         st, b = self.s.post("ops", "/plans", {"day": 3, "slots": 5})
-        self.assertEqual(b["plan"]["upgrades"], [{"deployment_id": "d1", "package": "p", "version": "1.1.0"}])
+        self.assertEqual(b["plan"]["upgrades"], [{"deployment_id": "d1", "ecosystem": "plain", "package": "p", "version": "1.1.0"}])
         self.assertEqual(self.s.post("ops", "/plans", {"day": 3, "slots": 5})[1]["error"]["code"], "already_planned")
         self.assertEqual(self.s.post("ops", "/plans", {"day": 2, "slots": 5})[1]["error"]["code"], "stale_time")
         st, b = self.s.post("ops", "/plans", {"day": 8, "slots": 0})
@@ -197,7 +197,7 @@ class TestPlans(unittest.TestCase):
         self.s.advisory("A", "p", [{"introduced": "1.4.0", "fixed": "2.0.0"}], sev=50)
         self.s.scan("d1", [("p", "1.5.0")], 1)
         b = self.s.post("ops", "/plans", {"day": 0 + 7, "slots": 3})[1]
-        self.assertEqual(b["plan"]["upgrades"], [{"deployment_id": "d1", "package": "p", "version": "2.0.0"}])
+        self.assertEqual(b["plan"]["upgrades"], [{"deployment_id": "d1", "ecosystem": "plain", "package": "p", "version": "2.0.0"}])
         # an exposure no newer release closes yields no upgrade even with free slots
         self.s.reset()
         self.s.release("p", "1.0.0")

@@ -12,13 +12,13 @@ import re
 import threading
 from urllib.parse import parse_qsl, unquote
 
-from . import planner
+from . import dashboard, planner
 from .state import State, fingerprint
 from .store import Store
 from .validate import (
-    ID_RE, Invalid, check_fields, fail, fmt_version, idem_key_valid, parse_json, parse_ranges,
-    parse_version, req_criticality, req_day, req_id, req_int, req_package, req_token,
-    req_windows,
+    ID_RE, Invalid, check_fields, fail, idem_key_valid, parse_json, parse_ranges,
+    parse_version, req_criticality, req_day, req_ecosystem, req_ecosystem_value, req_id, req_int,
+    req_package, req_token, req_windows,
 )
 
 ALL_CALLERS = ("ops", "feed", "scanner", "team")
@@ -42,11 +42,16 @@ def _route(method, pattern, name, roles, idem=False):
 
 ROUTES = [
     _route("GET", r"/health", "health", None),
+    _route("GET", r"/dashboard", "dashboard", None),
+    _route("GET", r"/dashboard\.js", "dashboard_js", None),
+    _route("GET", r"/dashboard\.css", "dashboard_css", None),
     _route("POST", r"/_test/reset", "reset", None),
     _route("POST", r"/_test/import", "import", None),
     _route("GET", r"/_test/export", "export", None),
     _route("POST", r"/tokens", "tokens", ("ops",), True),
     _route("POST", r"/releases", "releases", ("feed",), True),
+    _route("POST", r"/yanks", "yanks", ("feed",), True),
+    _route("POST", r"/freezes", "freezes", ("team", "ops"), True),
     _route("POST", r"/advisories", "advisories", ("feed",), True),
     _route("GET", r"/advisories/([^/]*)", "get_advisory", ("ops",)),
     _route("POST", r"/advisories/([^/]*)/exploited", "exploited", ("feed",), True),
@@ -108,6 +113,8 @@ class Service(object):
             if not self.ready:
                 return 503, err_text("not_ready", "service is loading")
             return 200, json.dumps({"status": "ok"})
+        if name in ("dashboard", "dashboard_js", "dashboard_css"):
+            return 200, dashboard.asset(name)
         if not self.ready:
             return 503, err_text("not_ready", "service is loading")
         # JSON parse has no state dependence; do it before taking the lock, report it late.
@@ -251,39 +258,88 @@ class Service(object):
     # ------------------------------------------------------------- releases
     def _do_releases(self, st, caller, kind, ids, body, body_error, headers, query):
         def validate(b):
-            check_fields(b, ("package", "version", "day"))
-            return (req_package(b["package"]), parse_version(b["version"]), req_day(b["day"]))
+            check_fields(b, ("package", "version", "day"), ("ecosystem",))
+            eco = req_ecosystem(b)
+            pkg = req_package(b["package"])
+            return (eco, pkg, parse_version(eco, b["version"]), b["version"], req_day(b["day"]))
 
         def run(p):
-            pkg, v, day = p
-            if (pkg, v) in st.rel_set:
+            eco, pkg, key, text, day = p
+            if st.is_released((eco, pkg), key):
                 raise Refusal(409, "already_released", "package and version already released")
-            ver = fmt_version(v)
-            return ({"t": "release", "package": pkg, "version": ver, "day": day}, 201,
-                    {"release": {"package": pkg, "version": ver, "day": day}})
+            return ({"t": "release", "eco": eco, "package": pkg, "version": text, "day": day}, 201,
+                    {"release": {"ecosystem": eco, "package": pkg, "version": text, "day": day}})
 
         return self._mutate(st, caller, "POST", "/releases", body, body_error, headers, validate, run)
+
+    # ---------------------------------------------------------------- yanks
+    def _do_yanks(self, st, caller, kind, ids, body, body_error, headers, query):
+        def validate(b):
+            check_fields(b, ("package", "version", "day"), ("ecosystem",))
+            eco = req_ecosystem(b)
+            pkg = req_package(b["package"])
+            return (eco, pkg, parse_version(eco, b["version"]), req_day(b["day"]))
+
+        def run(p):
+            eco, pkg, key, day = p
+            pk = (eco, pkg)
+            if not st.is_released(pk, key):
+                raise Refusal(409, "unknown_release", "package and version are not released")
+            if (pk, key) in st.yanked:
+                raise Refusal(409, "already_yanked", "release is already yanked")
+            text = st.rel_text[pk][key]
+            return ({"t": "yank", "eco": eco, "package": pkg, "version": text, "day": day}, 200,
+                    {"yank": {"ecosystem": eco, "package": pkg, "version": text, "day": day}})
+
+        return self._mutate(st, caller, "POST", "/yanks", body, body_error, headers, validate, run)
+
+    # -------------------------------------------------------------- freezes
+    def _do_freezes(self, st, caller, kind, ids, body, body_error, headers, query):
+        def validate(b):
+            check_fields(b, ("deployment_id", "from", "until", "day"))
+            dep_id = req_id(b["deployment_id"], "deployment_id")
+            day = req_day(b["day"])
+            lo = req_day(b["from"], "from")
+            hi = req_day(b["until"], "until")
+            if lo < day:
+                fail("from must be at least day")
+            if hi < lo:
+                fail("until must be at least from")
+            return dep_id, lo, hi, day
+
+        def run(p):
+            dep_id, lo, hi, day = p
+            dep = st.deployments.get(dep_id)
+            if dep is None or (kind == "team" and caller != "team:" + dep.team):
+                raise Refusal(404, "not_found", "unknown deployment")
+            return ({"t": "freeze", "dep": dep.id, "from": lo, "until": hi, "day": day}, 201,
+                    {"freeze": {"deployment_id": dep.id, "from": lo, "until": hi, "day": day}})
+
+        return self._mutate(st, caller, "POST", "/freezes", body, body_error, headers, validate, run)
 
     # ----------------------------------------------------------- advisories
     def _do_advisories(self, st, caller, kind, ids, body, body_error, headers, query):
         def validate(b):
-            check_fields(b, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+            check_fields(b, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"),
+                         ("ecosystem",))
             aid = req_id(b["advisory_id"], "advisory_id")
+            eco = req_ecosystem(b)
             pkg = req_package(b["package"])
-            ranges_out, _ = parse_ranges(b["ranges"])
+            ranges_out, _ = parse_ranges(eco, b["ranges"])
             sev = req_int(b["severity"], "severity", 0, 100)
             lik = req_int(b["likelihood"], "likelihood", 0, 1000)
-            return (aid, pkg, ranges_out, sev, lik, req_day(b["day"]))
+            return (aid, eco, pkg, ranges_out, sev, lik, req_day(b["day"]))
 
         def run(p):
-            aid, pkg, ranges_out, sev, lik, day = p
+            aid, eco, pkg, ranges_out, sev, lik, day = p
             if aid in st.advisories:
                 raise Refusal(409, "already_exists", "advisory already exists")
-            view = {"advisory_id": aid, "package": pkg, "ranges": ranges_out, "severity": sev,
-                    "likelihood": lik, "published_day": day, "exploited_day": None}
+            view = {"advisory_id": aid, "ecosystem": eco, "package": pkg, "ranges": ranges_out,
+                    "severity": sev, "likelihood": lik, "published_day": day,
+                    "exploited_day": None}
             entry = {"t": "advisory", "day": day,
-                     "adv": {"advisory_id": aid, "package": pkg, "ranges": ranges_out,
-                             "severity": sev, "likelihood": lik}}
+                     "adv": {"advisory_id": aid, "ecosystem": eco, "package": pkg,
+                             "ranges": ranges_out, "severity": sev, "likelihood": lik}}
             return entry, 201, {"advisory": view}
 
         return self._mutate(st, caller, "POST", "/advisories", body, body_error, headers, validate, run)
@@ -334,23 +390,25 @@ class Service(object):
                 fail("packages must be a list")
             pk = {}
             for p in b["packages"]:
-                check_fields(p, ("package", "version"), what="package entry")
+                check_fields(p, ("package", "version"), ("ecosystem",), what="package entry")
+                eco = req_ecosystem(p)
                 name = req_package(p["package"])
-                if name in pk:
+                if (eco, name) in pk:
                     fail("package listed twice")
-                pk[name] = parse_version(p["version"])
+                pk[(eco, name)] = (parse_version(eco, p["version"]), p["version"])
             return day, pk
 
         def run(p):
             day, pk = p
-            for name, v in pk.items():
-                if (name, v) not in st.rel_set:
+            for pkg, (key, _text) in pk.items():
+                if not st.is_released(pkg, key):
                     raise Refusal(409, "unknown_release", "package and version are not released")
             pkgs = sorted(pk.items())
             entry = {"t": "scan", "dep": dep.id, "day": day,
-                     "packages": [[n, fmt_version(v)] for n, v in pkgs]}
+                     "packages": [[n[0], n[1], t] for n, (_k, t) in pkgs]}
             view = st.dep_view(dep)
-            view["packages"] = [{"package": n, "version": fmt_version(v)} for n, v in pkgs]
+            view["packages"] = [{"ecosystem": n[0], "package": n[1], "version": t}
+                                for n, (_k, t) in pkgs]
             view["last_scan_day"] = day
             return entry, 200, {"deployment": view}
 
@@ -388,7 +446,7 @@ class Service(object):
     def _do_exposures(self, st, caller, kind, ids, body, body_error, headers, query):
         params = {}
         for k, v in parse_qsl(query, keep_blank_values=True):
-            if k in ("deployment_id", "limit", "after"):
+            if k in ("deployment_id", "limit", "after", "ecosystem"):
                 if k in params:
                     # a repeated parameter: its 404/422 is decided below, in order
                     params[k] = (params[k][0], True)
@@ -413,8 +471,11 @@ class Service(object):
             if len(parts) != 2 or not ID_RE.fullmatch(parts[0]) or not ID_RE.fullmatch(parts[1]):
                 fail("after must be <deployment_id>/<advisory_id>")
             after = (parts[0], parts[1])
+        eco = None
+        if "ecosystem" in params:
+            eco = req_ecosystem_value(params["ecosystem"][0], "ecosystem")
         team = caller[5:] if kind == "team" else None
-        rows, more = st.list_exposures(team, dep_filter, limit, after)
+        rows, more = st.list_exposures(team, dep_filter, limit, after, eco)
         return 200, json.dumps({"exposures": rows, "has_more": more})
 
     def _do_summary(self, st, caller, kind, ids, body, body_error, headers, query):

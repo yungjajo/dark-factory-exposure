@@ -6,7 +6,8 @@ Everything raises ``Invalid`` which the service maps to ``422 validation_failed`
 import json
 import re
 
-VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+from . import versions
+
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
@@ -83,17 +84,28 @@ def req_str(value, name):
     return value
 
 
-def parse_version(value, name="version"):
-    if type(value) is not str:
-        fail("%s must be a string" % name)
-    m = VERSION_RE.fullmatch(value)
-    if not m:
-        fail("%s is not a valid MAJOR.MINOR.PATCH version" % name)
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+def parse_version(eco, value, name="version"):
+    """Return the order key of a version text of the ecosystem; Invalid when it is not one."""
+    try:
+        return versions.parse(eco, value)
+    except ValueError:
+        fail("%s is not a valid %s version" % (name, eco))
 
 
-def fmt_version(t):
-    return "%d.%d.%d" % t
+def req_ecosystem(obj, name="ecosystem"):
+    """The ecosystem of a record: absent means plain; anything else must be a known name."""
+    if name not in obj:
+        return "plain"
+    v = obj[name]
+    if type(v) is not str or v not in versions.ECOSYSTEMS:
+        fail("%s must be one of %s" % (name, ", ".join(versions.ECOSYSTEMS)))
+    return v
+
+
+def req_ecosystem_value(v, name="ecosystem"):
+    if type(v) is not str or v not in versions.ECOSYSTEMS:
+        fail("%s must be one of %s" % (name, ", ".join(versions.ECOSYSTEMS)))
+    return v
 
 
 def req_package(value, name="package"):
@@ -130,8 +142,9 @@ def req_windows(value):
     return list(value)
 
 
-def parse_ranges(value):
-    """Return (ranges_out, ranges_internal)."""
+def parse_ranges(eco, value):
+    """Return (ranges_out, ranges_internal); bounds are in the advisory's ecosystem and kept
+    as published."""
     if type(value) is not list or not 1 <= len(value) <= 10:
         fail("ranges must hold 1 to 10 ranges")
     out = []
@@ -140,13 +153,12 @@ def parse_ranges(value):
         check_fields(r, ("introduced", "fixed"), what="range")
         lo = hi = None
         if r["introduced"] is not None:
-            lo = parse_version(r["introduced"], "introduced")
+            lo = parse_version(eco, r["introduced"], "introduced")
         if r["fixed"] is not None:
-            hi = parse_version(r["fixed"], "fixed")
+            hi = parse_version(eco, r["fixed"], "fixed")
         if lo is not None and hi is not None and not lo < hi:
             fail("introduced must be older than fixed")
-        out.append({"introduced": None if lo is None else fmt_version(lo),
-                    "fixed": None if hi is None else fmt_version(hi)})
+        out.append({"introduced": r["introduced"], "fixed": r["fixed"]})
         internal.append((lo, hi))
     return out, internal
 

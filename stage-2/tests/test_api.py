@@ -165,11 +165,11 @@ class TestValidation(ApiCase):
 class TestDomain(ApiCase):
     def test_releases_and_advisories(self):
         st, b = self.s.post("feed", "/releases", {"package": "libz", "version": "1.2.0", "day": 0})
-        self.assertEqual((st, b), (201, {"release": {"package": "libz", "version": "1.2.0", "day": 0}}))
+        self.assertEqual((st, b), (201, {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 0}}))
         self.err(self.s.post("feed", "/releases", {"package": "libz", "version": "1.2.0", "day": 1}), 409, "already_released")
         rng = [{"introduced": "1.0.0", "fixed": "1.2.0"}]
         b = self.s.advisory("A1", "libz", rng, sev=75, lik=120, day=3)
-        self.assertEqual(b, {"advisory": {"advisory_id": "A1", "package": "libz", "ranges": rng, "severity": 75,
+        self.assertEqual(b, {"advisory": {"advisory_id": "A1", "ecosystem": "plain", "package": "libz", "ranges": rng, "severity": 75,
                                           "likelihood": 120, "published_day": 3, "exploited_day": None}})
         self.err(self.s.post("feed", "/advisories", {"advisory_id": "A1", "package": "libz", "ranges": rng,
                                                      "severity": 1, "likelihood": 1, "day": 3}), 409, "already_exists")
@@ -197,9 +197,9 @@ class TestDomain(ApiCase):
         self.s.advisory("A1", "libz", [{"introduced": "1.0.0", "fixed": "1.2.0"}], sev=75, day=1)
         st, b = self.s.post("scanner", "/deployments/d1/scans", {"day": 4, "packages": [{"package": "libz", "version": "1.0.0"}]})
         self.assertEqual(b, {"deployment": {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 3],
-                                            "packages": [{"package": "libz", "version": "1.0.0"}], "last_scan_day": 4}})
+                                            "packages": [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}], "last_scan_day": 4}})
         ex = self.s.get("ops", "/exposures")[1]
-        self.assertEqual(ex, {"exposures": [{"deployment_id": "d1", "advisory_id": "A1", "package": "libz", "version": "1.0.0",
+        self.assertEqual(ex, {"exposures": [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0",
                                              "opened_day": 4, "fix_by": 34, "exploited": False, "overdue": False}], "has_more": False})
         self.s.scan("d1", [("libz", "1.1.0")], 6)  # still exposed: same exposure, new version
         e = self.s.get("ops", "/exposures")[1]["exposures"][0]

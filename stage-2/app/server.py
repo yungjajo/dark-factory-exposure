@@ -60,8 +60,17 @@ class Handler(BaseHTTPRequestHandler):
             data = b""
         else:
             data = text.encode("utf-8")
+        ctype = getattr(text, "ctype", None)
         self.send_response(status)
-        if status != 204:
+        if ctype:
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'none'; script-src 'self'; style-src 'self'; "
+                             "connect-src 'self'; base-uri 'none'; form-action 'none'; "
+                             "frame-ancestors 'none'")
+        elif status != 204:
             self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()

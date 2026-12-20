@@ -1,69 +1,82 @@
-"""Patch-plan selection (spec sections 1, 10, 14).
+"""Patch-plan selection (stage-1 sections 1, 10, 14 as amended by stage 2).
 
-``baseline`` is exactly the section 14 starting policy and the permanent fallback.
-``improved`` (selected with PLANNER=improved) keeps every hard rule of the baseline
-(rules 3 and 4) and only changes *which* closing upgrade is chosen and in which order
-pairs are taken.
+The policy is the stage-2 "starting policy": every package is in its ecosystem, versions
+compare in that ecosystem's order, upgrades of one non-``plain`` package to the same version
+share one slot, a ``plain`` upgrade takes a slot of its own, no frozen deployment and no
+yanked release is used, and a version that would take the plan over ``slots`` is skipped.
 """
 import bisect
-import os
 
 from .state import weight
-from .validate import fmt_version
 
 
 def safe_versions(st, adv):
-    """Released versions of the advisory's package that lie outside every range, sorted."""
-    gen = st.rel_gen.get(adv.package, 0)
+    """Released, non-yanked versions of the advisory's package that lie outside every range,
+    sorted oldest first."""
+    pkg = adv.package
+    gen = st.rel_gen.get(pkg, 0)
     c = st.safe_cache.get(adv.id)
     if c is not None and c[0] == gen:
         return c[1]
-    vs = [v for v in st.rel_sorted.get(adv.package, ()) if not adv.contains(v)]
+    yanked = st.yanked
+    vs = [v for v in st.rel_sorted.get(pkg, ())
+          if not adv.contains(v) and (pkg, v) not in yanked]
     st.safe_cache[adv.id] = (gen, vs)
     return vs
 
 
 def _closing_candidates(st, day):
-    """Yield (dep, adv, ex, cur_version, closing_safe_list, first_index) for every open exposure
-    on a deployment whose windows include `day` and that some newer released version closes."""
+    """Yield (dep, adv, ex, safe_list, first_index) for every open exposure on a deployment
+    whose windows include `day` (and which is not frozen on it) that some newer released,
+    non-yanked version closes."""
     dow = day % 7
     for dep_id in st.dep_order:
         dep = st.deployments[dep_id]
-        if dow not in dep.wset:
+        if dow not in dep.wset or dep.frozen(day):
             continue
         exps = st.exp[dep_id]
         if not exps:
             continue
         for aid in st.exp_ids[dep_id]:
             adv = st.advisories[aid]
-            cur = dep.packages[adv.package]
+            cur = dep.packages[adv.package][0]
             safe = safe_versions(st, adv)
             i = bisect.bisect_right(safe, cur)
             if i < len(safe):
-                yield dep, adv, exps[aid], cur, safe, i
-
-
-def plan_baseline(st, day, slots):
-    best = {}
-    for dep, adv, ex, cur, safe, i in _closing_candidates(st, day):
-        key = (-weight(dep.criticality, adv, ex, day), dep.id, adv.id)
-        pair = (dep.id, adv.package)
-        old = best.get(pair)
-        if old is None or key < old[0]:
-            best[pair] = (key, safe[i])
-    chosen = sorted(best.items(), key=lambda kv: kv[1][0])[:slots]
-    ups = [{"deployment_id": pair[0], "package": pair[1], "version": fmt_version(v)}
-           for pair, (key, v) in chosen]
-    ups.sort(key=lambda u: (u["deployment_id"], u["package"]))
-    return ups
+                yield dep, adv, exps[aid], safe, i
 
 
 def make_plan(st, day, slots):
-    mode = os.environ.get("PLANNER", "baseline").strip().lower()
-    if mode == "improved":
-        try:
-            from .planner2 import plan_improved
-            return plan_improved(st, day, slots)
-        except ImportError:
-            pass
-    return plan_baseline(st, day, slots)
+    cands = []
+    for dep, adv, ex, safe, i in _closing_candidates(st, day):
+        cands.append((-weight(dep.criticality, adv, ex, day), dep.id, adv.id, adv.package, safe, i))
+    cands.sort(key=lambda c: c[:3])
+
+    used_pairs = set()      # (deployment id, package) that already have an upgrade
+    shared = set()          # (package, version key) of the non-plain slots taken
+    plain_taken = 0
+    ups = []
+    for _w, dep_id, _aid, pkg, safe, i in cands:
+        if (dep_id, pkg) in used_pairs:
+            continue
+        taken = plain_taken + len(shared)
+        chosen = None
+        if pkg[0] == "plain":
+            if taken < slots:
+                chosen = safe[i]
+        else:
+            for j in range(i, len(safe)):
+                if (pkg, safe[j]) in shared or taken < slots:
+                    chosen = safe[j]
+                    break
+        if chosen is None:
+            continue                                  # passed over; the walk goes on
+        used_pairs.add((dep_id, pkg))
+        if pkg[0] == "plain":
+            plain_taken += 1
+        else:
+            shared.add((pkg, chosen))
+        ups.append({"deployment_id": dep_id, "ecosystem": pkg[0], "package": pkg[1],
+                    "version": st.rel_text[pkg][chosen]})
+    ups.sort(key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"]))
+    return ups

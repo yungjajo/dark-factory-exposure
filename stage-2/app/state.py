@@ -9,22 +9,31 @@ import hashlib
 import json
 
 from .validate import (
-    Invalid, check_fields, fail, fmt_version, parse_ranges, parse_version,
-    req_criticality, req_day, req_id, req_int, req_package, req_str, req_token,
-    req_windows, severity_sla, idem_key_valid,
+    Invalid, check_fields, fail, parse_ranges, parse_version, req_criticality, req_day,
+    req_ecosystem_value, req_id, req_int, req_package, req_str, req_token, req_windows,
+    severity_sla, idem_key_valid,
 )
 
-DOC_FORMAT = "exposure-stage1-state"
-DOC_VERSION = 1
+DOC_FORMAT = "exposure-stage2-state"
+DOC_VERSION = 2
 DOC_KEYS = (
     "format", "version", "highest_day", "ops_token", "feed_token", "scanner_token",
-    "teams", "deployments", "held_tokens", "token_changes", "releases", "advisories",
-    "scans", "changes", "exposures", "plans", "idempotency",
+    "teams", "deployments", "held_tokens", "token_changes", "releases", "yanks", "freezes",
+    "advisories", "scans", "changes", "exposures", "plans", "idempotency",
 )
+# A document exported by the stage-1 service (every package in it is in "plain").
+S1_FORMAT = "exposure-stage1-state"
+S1_VERSION = 1
+S1_KEYS = tuple(k for k in DOC_KEYS if k not in ("yanks", "freezes"))
+
+
+def pkg_out(pkg):
+    return {"ecosystem": pkg[0], "package": pkg[1]}
 
 
 class Dep(object):
-    __slots__ = ("id", "team", "criticality", "windows", "wset", "packages", "last_scan_day")
+    __slots__ = ("id", "team", "criticality", "windows", "wset", "packages", "last_scan_day",
+                 "freezes")
 
     def __init__(self, dep_id, team, criticality, windows):
         self.id = dep_id
@@ -32,8 +41,15 @@ class Dep(object):
         self.criticality = criticality
         self.windows = list(windows)
         self.wset = frozenset(windows)
-        self.packages = {}  # package -> version tuple
+        self.packages = {}  # (ecosystem, package) -> (version key, version text as scanned)
         self.last_scan_day = None
+        self.freezes = []   # [(from, until)]
+
+    def frozen(self, day):
+        for lo, hi in self.freezes:
+            if lo <= day <= hi:
+                return True
+        return False
 
 
 class Adv(object):
@@ -60,7 +76,8 @@ class Adv(object):
     def view(self):
         return {
             "advisory_id": self.id,
-            "package": self.package,
+            "ecosystem": self.package[0],
+            "package": self.package[1],
             "ranges": [dict(r) for r in self.ranges_out],
             "severity": self.severity,
             "likelihood": self.likelihood,
@@ -91,6 +108,7 @@ def fingerprint(method, path, body):
     return hashlib.sha256((method + " " + path + "\n" + canon).encode("utf-8")).hexdigest()
 
 
+
 class State(object):
     def __init__(self):
         self.highest = 0
@@ -105,13 +123,16 @@ class State(object):
         self.held = set()
         self.token_log = []
         self.releases_log = []
-        self.rel_sorted = {}       # package -> sorted version tuples
-        self.rel_set = set()       # (package, version tuple)
-        self.rel_gen = {}          # package -> int, bumps on release
+        self.yanks_log = []
+        self.freezes_log = []
+        self.rel_sorted = {}       # (eco, package) -> sorted version keys
+        self.rel_text = {}         # (eco, package) -> {version key: text as released}
+        self.rel_gen = {}          # (eco, package) -> int, bumps on release and on yank
+        self.yanked = set()        # ((eco, package), version key)
         self.safe_cache = {}       # advisory_id -> (gen, [versions outside every range])
         self.advisories = {}
         self.adv_by_pkg = {}
-        self.running = {}          # package -> set(deployment ids)
+        self.running = {}          # (eco, package) -> set(deployment ids)
         self.exp = {}              # deployment id -> {advisory id -> Expo}
         self.exp_ids = {}          # deployment id -> sorted advisory ids
         self.closed = []           # [dep, adv, opened, fix_by, closed_day]
@@ -189,7 +210,7 @@ class State(object):
 
     def _recompute_dep(self, dep, day):
         holds = set()
-        for pkg, v in dep.packages.items():
+        for pkg, (v, _text) in dep.packages.items():
             for aid in self.adv_by_pkg.get(pkg, ()):
                 if self.advisories[aid].contains(v):
                     holds.add(aid)
@@ -199,6 +220,23 @@ class State(object):
         for aid in sorted(holds):
             if aid not in cur:
                 self._open(dep.id, self.advisories[aid], day)
+
+    # --------------------------------------------------------------- releases
+    def _add_release(self, pkg, key, text, day):
+        bisect.insort(self.rel_sorted.setdefault(pkg, []), key)
+        self.rel_text.setdefault(pkg, {})[key] = text
+        self.rel_gen[pkg] = self.rel_gen.get(pkg, 0) + 1
+        self.releases_log.append({"ecosystem": pkg[0], "package": pkg[1], "version": text,
+                                  "day": day})
+
+    def is_released(self, pkg, key):
+        return key in self.rel_text.get(pkg, ())
+
+    def _add_yank(self, pkg, key, day):
+        self.yanked.add((pkg, key))
+        self.rel_gen[pkg] = self.rel_gen.get(pkg, 0) + 1
+        self.yanks_log.append({"ecosystem": pkg[0], "package": pkg[1],
+                               "version": self.rel_text[pkg][key], "day": day})
 
     # ----------------------------------------------------------- application
     def apply(self, e):
@@ -214,22 +252,29 @@ class State(object):
         pass
 
     def _a_release(self, e):
-        pkg = e["package"]
-        v = parse_version(e["version"])
-        bisect.insort(self.rel_sorted.setdefault(pkg, []), v)
-        self.rel_set.add((pkg, v))
-        self.rel_gen[pkg] = self.rel_gen.get(pkg, 0) + 1
-        self.releases_log.append({"package": pkg, "version": fmt_version(v), "day": e["day"]})
+        pkg = (e["eco"], e["package"])
+        self._add_release(pkg, parse_version(e["eco"], e["version"]), e["version"], e["day"])
+
+    def _a_yank(self, e):
+        pkg = (e["eco"], e["package"])
+        self._add_yank(pkg, parse_version(e["eco"], e["version"]), e["day"])
+
+    def _a_freeze(self, e):
+        dep = self.deployments[e["dep"]]
+        dep.freezes.append((e["from"], e["until"]))
+        self.freezes_log.append({"deployment_id": dep.id, "from": e["from"], "until": e["until"],
+                                 "day": e["day"]})
 
     def _a_advisory(self, e):
         a = e["adv"]
-        ranges_out, ranges = parse_ranges(a["ranges"])
-        adv = Adv(a["advisory_id"], a["package"], ranges_out, ranges, a["severity"],
+        eco = a["ecosystem"]
+        ranges_out, ranges = parse_ranges(eco, a["ranges"])
+        adv = Adv(a["advisory_id"], (eco, a["package"]), ranges_out, ranges, a["severity"],
                   a["likelihood"], e["day"])
         self.advisories[adv.id] = adv
         self.adv_by_pkg.setdefault(adv.package, []).append(adv.id)
         for dep_id in sorted(self.running.get(adv.package, ())):
-            v = self.deployments[dep_id].packages[adv.package]
+            v = self.deployments[dep_id].packages[adv.package][0]
             if adv.contains(v):
                 self._open(dep_id, adv, e["day"])
 
@@ -239,8 +284,8 @@ class State(object):
     def _a_scan(self, e):
         dep = self.deployments[e["dep"]]
         new = {}
-        for pkg, ver in e["packages"]:
-            new[pkg] = parse_version(ver)
+        for eco, name, text in e["packages"]:
+            new[(eco, name)] = (parse_version(eco, text), text)
         for pkg in dep.packages:
             if pkg not in new:
                 self.running[pkg].discard(dep.id)
@@ -250,7 +295,8 @@ class State(object):
         dep.last_scan_day = e["day"]
         self.scans_log.append({
             "deployment_id": dep.id, "day": e["day"],
-            "packages": [{"package": p, "version": fmt_version(v)} for p, v in sorted(new.items())],
+            "packages": [{"ecosystem": p[0], "package": p[1], "version": t}
+                         for p, (_k, t) in sorted(new.items())],
         })
         self._recompute_dep(dep, e["day"])
 
@@ -292,8 +338,8 @@ class State(object):
             "team_id": dep.team,
             "criticality": dep.criticality,
             "windows": list(dep.windows),
-            "packages": [{"package": p, "version": fmt_version(v)}
-                         for p, v in sorted(dep.packages.items())],
+            "packages": [{"ecosystem": p[0], "package": p[1], "version": t}
+                         for p, (_k, t) in sorted(dep.packages.items())],
             "last_scan_day": dep.last_scan_day,
         }
 
@@ -301,8 +347,9 @@ class State(object):
         return {
             "deployment_id": dep.id,
             "advisory_id": adv.id,
-            "package": adv.package,
-            "version": fmt_version(dep.packages[adv.package]),
+            "ecosystem": adv.package[0],
+            "package": adv.package[1],
+            "version": dep.packages[adv.package][1],
             "opened_day": ex.opened,
             "fix_by": ex.fix_by,
             "exploited": adv.exploited_day is not None,
@@ -327,7 +374,7 @@ class State(object):
         return {"day": day, "open_exposures": n, "overdue": overdue,
                 "exploited_open": expl, "risk": risk}
 
-    def list_exposures(self, team, dep_filter, limit, after):
+    def list_exposures(self, team, dep_filter, limit, after, eco=None):
         if dep_filter is not None:
             order = [dep_filter]
         elif team is not None:
@@ -352,11 +399,14 @@ class State(object):
             dep = self.deployments[dep_id]
             exps = self.exp[dep_id]
             for j in range(lo, len(ids)):
+                aid = ids[j]
+                adv = self.advisories[aid]
+                if eco is not None and adv.package[0] != eco:
+                    continue
                 if len(rows) >= limit:
                     more = True
                     break
-                aid = ids[j]
-                rows.append(self.expo_view(dep, self.advisories[aid], exps[aid]))
+                rows.append(self.expo_view(dep, adv, exps[aid]))
             if more:
                 break
         return rows, more
@@ -384,6 +434,8 @@ class State(object):
             "held_tokens": sorted(self.held),
             "token_changes": list(self.token_log),
             "releases": list(self.releases_log),
+            "yanks": list(self.yanks_log),
+            "freezes": list(self.freezes_log),
             "advisories": [a.view() for a in self.advisories.values()],
             "scans": list(self.scans_log),
             "changes": list(self.changes_log),
@@ -393,10 +445,65 @@ class State(object):
                              "body": v[2]} for k, v in self.idem.items()],
         }
 
+    @staticmethod
+    def convert_stage1(doc):
+        """Turn a document exported by the stage-1 service into a stage-2 document: every
+        package is in `plain`; there are no yanks and no freezes."""
+        check_fields(doc, S1_KEYS, what="document")
+
+        def plain(rec, what):
+            if type(rec) is not dict or "ecosystem" in rec:
+                fail("%s is not a stage-1 record" % what)
+            out = dict(rec)
+            out["ecosystem"] = "plain"
+            return out
+
+        def each(v, what, fn):
+            if type(v) is not list:
+                fail(what + " must be a list")
+            return [fn(x) for x in v]
+
+        def dep(d):
+            if type(d) is not dict:
+                fail("deployment must be an object")
+            d = dict(d)
+            d["packages"] = each(d.get("packages"), "packages", lambda p: plain(p, "package entry"))
+            return d
+
+        def scan(s):
+            if type(s) is not dict:
+                fail("scan must be an object")
+            s = dict(s)
+            s["packages"] = each(s.get("packages"), "packages", lambda p: plain(p, "package entry"))
+            return s
+
+        def plan(p):
+            if type(p) is not dict:
+                fail("plan must be an object")
+            p = dict(p)
+            p["upgrades"] = each(p.get("upgrades"), "upgrades", lambda u: plain(u, "upgrade"))
+            return p
+
+        new = dict(doc)
+        new["format"] = DOC_FORMAT
+        new["version"] = DOC_VERSION
+        new["deployments"] = each(doc["deployments"], "deployments", dep)
+        new["releases"] = each(doc["releases"], "releases", lambda r: plain(r, "release"))
+        new["advisories"] = each(doc["advisories"], "advisories", lambda a: plain(a, "advisory"))
+        new["scans"] = each(doc["scans"], "scans", scan)
+        new["plans"] = each(doc["plans"], "plans", plan)
+        new["yanks"] = []
+        new["freezes"] = []
+        return new
+
     @classmethod
     def from_doc(cls, doc):
-        """Validate a whole export document and build a new State; never touches live state."""
+        """Validate a whole export document (this service's or the stage-1 service's) and build
+        a new State; never touches live state."""
         try:
+            if (type(doc) is dict and doc.get("format") == S1_FORMAT
+                    and type(doc.get("version")) is int and doc["version"] == S1_VERSION):
+                doc = cls.convert_stage1(doc)
             return cls._from_doc(doc)
         except Invalid:
             raise
@@ -422,6 +529,9 @@ class State(object):
             if type(v) is not list:
                 fail(name + " must be a list")
             return v
+
+        def pkg_of(rec):
+            return (req_ecosystem_value(rec["ecosystem"]), req_package(rec["package"]))
 
         # tokens ---------------------------------------------------------
         st.ops_token = None if doc["ops_token"] is None else req_token(doc["ops_token"])
@@ -476,31 +586,39 @@ class State(object):
             raw_deps.append(d)
         st._finish_deployments()
 
-        # releases -------------------------------------------------------
+        # releases and yanks ---------------------------------------------
         for r in list_of(doc["releases"], "releases"):
-            check_fields(r, ("package", "version", "day"), what="release")
-            pkg = req_package(r["package"])
-            v = parse_version(r["version"])
-            if (pkg, v) in st.rel_set:
+            check_fields(r, ("ecosystem", "package", "version", "day"), what="release")
+            pkg = pkg_of(r)
+            key = parse_version(pkg[0], r["version"])
+            if st.is_released(pkg, key):
                 fail("duplicate release")
             day_of(r["day"], "day")
-            bisect.insort(st.rel_sorted.setdefault(pkg, []), v)
-            st.rel_set.add((pkg, v))
-            st.rel_gen[pkg] = st.rel_gen.get(pkg, 0) + 1
-            st.releases_log.append({"package": pkg, "version": fmt_version(v), "day": r["day"]})
+            st._add_release(pkg, key, r["version"], r["day"])
+        for y in list_of(doc["yanks"], "yanks"):
+            check_fields(y, ("ecosystem", "package", "version", "day"), what="yank")
+            pkg = pkg_of(y)
+            key = parse_version(pkg[0], y["version"])
+            if not st.is_released(pkg, key) or (pkg, key) in st.yanked:
+                fail("yank of an unreleased or already yanked release")
+            day_of(y["day"], "day")
+            st._add_yank(pkg, key, y["day"])
+            if st.rel_text[pkg][key] != y["version"]:
+                fail("a yank names the release as it was released")
 
         # advisories -----------------------------------------------------
         for a in list_of(doc["advisories"], "advisories"):
-            check_fields(a, ("advisory_id", "package", "ranges", "severity", "likelihood",
-                             "published_day", "exploited_day"), what="advisory")
+            check_fields(a, ("advisory_id", "ecosystem", "package", "ranges", "severity",
+                             "likelihood", "published_day", "exploited_day"), what="advisory")
             aid = req_id(a["advisory_id"], "advisory_id")
             if aid in st.advisories:
                 fail("duplicate advisory")
-            ranges_out, ranges = parse_ranges(a["ranges"])
+            pkg = pkg_of(a)
+            ranges_out, ranges = parse_ranges(pkg[0], a["ranges"])
             exploited = a["exploited_day"]
             if exploited is not None:
                 day_of(exploited, "exploited_day")
-            adv = Adv(aid, req_package(a["package"]), ranges_out, ranges,
+            adv = Adv(aid, pkg, ranges_out, ranges,
                       req_int(a["severity"], "severity", 0, 100),
                       req_int(a["likelihood"], "likelihood", 0, 1000),
                       day_of(a["published_day"], "published_day"), exploited)
@@ -514,25 +632,37 @@ class State(object):
             if last is not None:
                 day_of(last, "last_scan_day")
             dep.last_scan_day = last
-            seen = set()
             for p in list_of(d["packages"], "packages"):
-                check_fields(p, ("package", "version"), what="package entry")
-                pkg = req_package(p["package"])
-                v = parse_version(p["version"])
-                if pkg in seen:
+                check_fields(p, ("ecosystem", "package", "version"), what="package entry")
+                pkg = pkg_of(p)
+                v = parse_version(pkg[0], p["version"])
+                if pkg in dep.packages:
                     fail("duplicate package in deployment")
-                seen.add(pkg)
-                if (pkg, v) not in st.rel_set:
+                if not st.is_released(pkg, v):
                     fail("deployment runs an unreleased version")
-                dep.packages[pkg] = v
+                dep.packages[pkg] = (v, p["version"])
                 st.running.setdefault(pkg, set()).add(dep.id)
             if dep.packages and last is None:
                 fail("a deployment that runs packages has been scanned")
 
+        # freezes --------------------------------------------------------
+        for f in list_of(doc["freezes"], "freezes"):
+            check_fields(f, ("deployment_id", "from", "until", "day"), what="freeze")
+            if f["deployment_id"] not in st.deployments:
+                fail("freeze names unknown deployment")
+            fday = day_of(f["day"], "day")
+            lo = req_day(f["from"], "from")
+            hi = req_day(f["until"], "until")
+            if lo < fday or hi < lo:
+                fail("bad freeze window")
+            dep = st.deployments[f["deployment_id"]]
+            dep.freezes.append((lo, hi))
+            st.freezes_log.append({"deployment_id": dep.id, "from": lo, "until": hi, "day": fday})
+
         # exposures: derived state must be consistent ------------------------
         should = set()
         for dep in st.deployments.values():
-            for pkg, v in dep.packages.items():
+            for pkg, (v, _t) in dep.packages.items():
                 for aid in st.adv_by_pkg.get(pkg, ()):
                     if st.advisories[aid].contains(v):
                         should.add((dep.id, aid))
@@ -571,9 +701,10 @@ class State(object):
             day_of(s["day"], "day")
             pk = []
             for p in list_of(s["packages"], "packages"):
-                check_fields(p, ("package", "version"), what="package entry")
-                pk.append({"package": req_package(p["package"]),
-                           "version": fmt_version(parse_version(p["version"]))})
+                check_fields(p, ("ecosystem", "package", "version"), what="package entry")
+                pkg = pkg_of(p)
+                parse_version(pkg[0], p["version"])
+                pk.append({"ecosystem": pkg[0], "package": pkg[1], "version": p["version"]})
             st.scans_log.append({"deployment_id": s["deployment_id"], "day": s["day"],
                                  "packages": pk})
         for c in list_of(doc["changes"], "changes"):
@@ -595,19 +726,21 @@ class State(object):
             slots = req_int(p["slots"], "slots", 0, 1000)
             ups = []
             pairs = set()
+            taken = set()
             for u in list_of(p["upgrades"], "upgrades"):
-                check_fields(u, ("deployment_id", "package", "version"), what="upgrade")
+                check_fields(u, ("deployment_id", "ecosystem", "package", "version"), what="upgrade")
                 if u["deployment_id"] not in st.deployments:
                     fail("upgrade names unknown deployment")
-                pkg = req_package(u["package"])
-                v = parse_version(u["version"])
-                if (pkg, v) not in st.rel_set or (u["deployment_id"], pkg) in pairs:
+                pkg = pkg_of(u)
+                v = parse_version(pkg[0], u["version"])
+                if not st.is_released(pkg, v) or (u["deployment_id"], pkg) in pairs:
                     fail("bad upgrade")
                 pairs.add((u["deployment_id"], pkg))
-                ups.append({"deployment_id": u["deployment_id"], "package": pkg,
-                            "version": fmt_version(v)})
-            if len(ups) > slots:
-                fail("plan has more upgrades than slots")
+                taken.add((pkg, v) if pkg[0] != "plain" else (pkg, v, u["deployment_id"]))
+                ups.append({"deployment_id": u["deployment_id"], "ecosystem": pkg[0],
+                            "package": pkg[1], "version": u["version"]})
+            if len(taken) > slots:
+                fail("plan takes more slots than it has")
             st.plans[pday] = {"day": pday, "slots": slots, "upgrades": ups}
 
         # idempotency ----------------------------------------------------
