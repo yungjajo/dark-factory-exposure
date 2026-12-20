@@ -138,8 +138,8 @@ def durability():
     ra = advisory("A1", "libz", [{"introduced": None, "fixed": "1.2.0"}], 75, 2, key="dur-a1")
     ok("advisory replay after restart", (ra.status, ra.body) == (r_adv.status, r_adv.body))
     ok("stale day survives restart", release("libx", "1.0.0", 3).code == "stale_time")
-    ok("frozen day still frozen after restart (no d1 upgrade on 10)", all(u["deployment_id"] != "d1" for u in plan(10, 9).body["plan"]["upgrades"]))
     ok("one plan per day survives restart", plan(7, 1).code == "already_planned")
+    ok("frozen day still frozen after restart (no d1 upgrade on 10)", all(u["deployment_id"] != "d1" for u in plan(10, 9).body["plan"]["upgrades"]))
     # kill immediately after each acknowledged write, many cycles
     bad = 0
     for i in range(8):
