@@ -140,11 +140,11 @@ class MaxVolume(unittest.TestCase):
         st, raw = rawcall(BASE, "POST", "/_test/import", None, doc, timeout=30)
         self.assertEqual(st, 204, raw[:200]); self.assertLess(time.time() - t, 10, "import")
         self.assertEqual([rawcall(BASE, "GET", p, OPS)[1] for p in ["/summary", "/deployments/d007", "/summary?as_of=60", "/exposures?limit=500&as_of=100"]], before)
-        print("\nLATENCY (s) name: n / p50 / p99 / max   (export doc %.1f MB)" % (len(doc) / 1e6))
+        print("\nLATENCY (s) name: n / p50 / p95 / p99 / max   (export doc %.1f MB)" % (len(doc) / 1e6))
         bad = []
         for k, v in sorted(self.lat.items()):
             v = sorted(v)
-            print("  %-24s %5d %.3f %.3f %.3f" % (k, len(v), v[len(v) // 2], v[max(0, int(len(v) * .99) - 1)], v[-1]))
+            print("  %-24s %5d %.3f %.3f %.3f %.3f" % (k, len(v), v[len(v) // 2], v[max(0, int(len(v) * .95) - 1)], v[max(0, int(len(v) * .99) - 1)], v[-1]))
             if v[-1] >= 1.0:
                 bad.append((k, v[-1]))
         self.assertEqual(bad, [], "requests exceeded the 1 s budget")
