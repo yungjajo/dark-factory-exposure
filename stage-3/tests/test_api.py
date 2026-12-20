@@ -165,7 +165,7 @@ class TestValidation(ApiCase):
 class TestDomain(ApiCase):
     def test_releases_and_advisories(self):
         st, b = self.s.post("feed", "/releases", {"package": "libz", "version": "1.2.0", "day": 0})
-        self.assertEqual((st, b), (201, {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 0}}))
+        self.assertEqual((st, b), (201, {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 0, "requires": []}}))
         self.err(self.s.post("feed", "/releases", {"package": "libz", "version": "1.2.0", "day": 1}), 409, "already_released")
         rng = [{"introduced": "1.0.0", "fixed": "1.2.0"}]
         b = self.s.advisory("A1", "libz", rng, sev=75, lik=120, day=3)
@@ -200,7 +200,7 @@ class TestDomain(ApiCase):
                                             "packages": [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}], "last_scan_day": 4}})
         ex = self.s.get("ops", "/exposures")[1]
         self.assertEqual(ex, {"exposures": [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0",
-                                             "opened_day": 4, "fix_by": 34, "exploited": False, "overdue": False}], "has_more": False})
+                                             "via": ["libz"], "opened_day": 4, "fix_by": 34, "exploited": False, "overdue": False}], "has_more": False})
         self.s.scan("d1", [("libz", "1.1.0")], 6)  # still exposed: same exposure, new version
         e = self.s.get("ops", "/exposures")[1]["exposures"][0]
         self.assertEqual((e["version"], e["opened_day"], e["fix_by"]), ("1.1.0", 4, 34))

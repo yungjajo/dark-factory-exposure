@@ -142,6 +142,19 @@ def req_windows(value):
     return list(value)
 
 
+def parse_range(eco, r):
+    """One range {"introduced", "fixed"}: return (as published, (lo, hi) as order keys)."""
+    check_fields(r, ("introduced", "fixed"), what="range")
+    lo = hi = None
+    if r["introduced"] is not None:
+        lo = parse_version(eco, r["introduced"], "introduced")
+    if r["fixed"] is not None:
+        hi = parse_version(eco, r["fixed"], "fixed")
+    if lo is not None and hi is not None and not lo < hi:
+        fail("introduced must be older than fixed")
+    return {"introduced": r["introduced"], "fixed": r["fixed"]}, (lo, hi)
+
+
 def parse_ranges(eco, value):
     """Return (ranges_out, ranges_internal); bounds are in the advisory's ecosystem and kept
     as published."""
@@ -150,17 +163,33 @@ def parse_ranges(eco, value):
     out = []
     internal = []
     for r in value:
-        check_fields(r, ("introduced", "fixed"), what="range")
-        lo = hi = None
-        if r["introduced"] is not None:
-            lo = parse_version(eco, r["introduced"], "introduced")
-        if r["fixed"] is not None:
-            hi = parse_version(eco, r["fixed"], "fixed")
-        if lo is not None and hi is not None and not lo < hi:
-            fail("introduced must be older than fixed")
-        out.append({"introduced": r["introduced"], "fixed": r["fixed"]})
-        internal.append((lo, hi))
+        rout, rin = parse_range(eco, r)
+        out.append(rout)
+        internal.append(rin)
     return out, internal
+
+
+def parse_requires(eco, own, value):
+    """A release's `requires` (stage 3): up to 10 entries {"package", "range"}, each naming
+    another package of the same ecosystem, at most once.  Returns (as published, internal)
+    where internal is a tuple of ((eco, package), lo, hi)."""
+    if type(value) is not list or len(value) > 10:
+        fail("requires must be a list of at most 10 requirements")
+    out = []
+    internal = []
+    seen = set()
+    for r in value:
+        check_fields(r, ("package", "range"), what="requirement")
+        name = req_package(r["package"])
+        if name == own:
+            fail("a release may not require its own package")
+        if name in seen:
+            fail("a package may be required once per release")
+        seen.add(name)
+        rout, rin = parse_range(eco, r["range"])
+        out.append({"package": name, "range": rout})
+        internal.append(((eco, name), rin[0], rin[1]))
+    return out, tuple(internal)
 
 
 def idem_key_valid(key):

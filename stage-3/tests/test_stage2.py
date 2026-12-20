@@ -191,9 +191,9 @@ class Case(unittest.TestCase):
 class TestEcosystems(Case):
     def test_default_and_records(self):
         b = self.rel(None, "libz", "1.0.0")
-        self.assertEqual(b, {"release": {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 0}})
+        self.assertEqual(b, {"release": {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 0, "requires": []}})
         b = self.rel("heron", "libz", "2.0", day=1)
-        self.assertEqual(b["release"], {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 1})
+        self.assertEqual(b["release"], {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 1, "requires": []})
         # same package name in two ecosystems: independent releases
         self.rel("crane", "libz", "1.0.0", day=1)
         self.rel("plain", "libz", "1.0.0", day=1, expect=409)
@@ -663,7 +663,7 @@ class TestStage1Import(Case):
 
         after = {p: self.s.get("ops", p)[1] for p in before}
         self.assertEqual(after["/summary"], before["/summary"])
-        strip = lambda o: json.loads(re.sub(r'"ecosystem": "plain", ', "", json.dumps(o)))
+        strip = lambda o: json.loads(re.sub(r', "via": \["libz"\]', "", re.sub(r'"ecosystem": "plain", ', "", json.dumps(o))))
         self.assertEqual(strip(after["/deployments/d1"]), before["/deployments/d1"])
         self.assertEqual(strip(after["/deployments/d2"]), before["/deployments/d2"])
         self.assertEqual(strip(after["/exposures"]), before["/exposures"])
@@ -696,7 +696,7 @@ class TestStage1Import(Case):
         self.assertEqual(st, 201, b)
         # a second round trip: export from stage 2 and import it again
         st, doc2 = self.s.call("GET", "/_test/export")
-        self.assertEqual(doc2["format"], "exposure-stage2-state")
+        self.assertEqual(doc2["format"], "exposure-stage3-state")
         self.assertEqual(self.s.call("POST", "/_test/import", doc2)[0], 204)
         self.assertEqual(self.s.get("ops", "/summary")[1]["day"], 10)
 

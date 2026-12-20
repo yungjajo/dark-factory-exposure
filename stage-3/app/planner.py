@@ -1,13 +1,37 @@
-"""Patch-plan selection (stage-1 sections 1, 10, 14 as amended by stage 2).
+"""Patch-plan selection (stage-1 sections 1, 10, 14 as amended by stages 2 and 3).
 
-The policy is the stage-2 "starting policy": every package is in its ecosystem, versions
-compare in that ecosystem's order, upgrades of one non-``plain`` package to the same version
-share one slot, a ``plain`` upgrade takes a slot of its own, no frozen deployment and no
-yanked release is used, and a version that would take the plan over ``slots`` is skipped.
+The policy is the stage-3 "starting policy":
+
+* every package is in its ecosystem, versions compare in that ecosystem's order, upgrades of
+  one non-``plain`` package to the same version share one slot, a ``plain`` upgrade takes a
+  slot of its own, no frozen deployment and no yanked release is used;
+* the upgrades of one deployment in a plan are carried out together, so (rule 3) after them
+  every requirement of an upgraded package holds, and so does every requirement *on* an
+  upgraded package (``Plan.valid``);
+* walk the list of exposures (weight on the plan day, then deployment id, then advisory id);
+  add a single upgrade when rule 3 allows it, to the oldest version that closes the exposure
+  and that rule 3 allows; after each addition walk again;
+* when a walk adds nothing, take the first exposure on the list that a *set* of upgrades of
+  its deployment would close (rule 3 allowing the set together), add such a set with the
+  fewest upgrades (then the fewest new slots, then the oldest versions in package order) and
+  walk again; stop when there is none.
+
+That stop condition is rule 4.  The set search is complete (iterative deepening over the
+number of upgraded packages; versions of a package that no requirement can tell apart are
+tried once); it only gives up when a plan takes ~``TIME_BUDGET`` seconds (RUN.md, "Planner
+limits"), returning the plan built so far, which satisfies rules 1-3 and 5.
 """
 import bisect
+import time
 
 from .state import weight
+
+TIME_BUDGET = 0.6        # seconds for one plan, then the plan so far is returned
+SEARCH_NODES = 20000     # nodes of one set search before it is given up (safety valve)
+
+
+class _Stop(Exception):
+    pass
 
 
 def safe_versions(st, adv):
@@ -46,37 +70,360 @@ def _closing_candidates(st, day):
                 yield dep, adv, exps[aid], safe, i
 
 
+def _in_range(v, lo, hi):
+    return (lo is None or v >= lo) and (hi is None or v < hi)
+
+
+class DepCtx(object):
+    """What a deployment runs (R) and which running package requires which (`rev`)."""
+    __slots__ = ("R", "rev", "simple", "set_ver", "cands", "bounds")
+
+    def __init__(self, st, dep):
+        self.R = {p: k for p, (k, _t) in dep.packages.items()}
+        self.rev = {}
+        rr = st.rel_req
+        for p, k in self.R.items():
+            for (q, lo, hi) in rr.get((p, k), ()):
+                self.rev.setdefault(q, []).append((p, lo, hi))
+        # no release of any package it runs requires anything: rule 3's new sentence is vacuous
+        self.simple = not any(p in st.req_pkgs for p in self.R)
+        self.set_ver = None
+        self.cands = None
+        self.bounds = None
+
+
+class Plan(object):
+    def __init__(self, st, day, slots, deadline):
+        self.st = st
+        self.day = day
+        self.slots = slots
+        self.deadline = deadline
+        self.E = {}             # deployment id -> {package: version key} the plan upgrades
+        self.dver = {}          # deployment id -> number of upgrades added (cache key)
+        self.shared = set()     # (package, version key) of the non-plain slots taken
+        self.plain_taken = 0
+        self.dctx = {}
+        self.invalid = set()    # (dep id, dver, package, version): rule 3 refuses it
+        self.set_fail = {}      # (dep id, dver, package, advisory id) -> slot state when it failed
+        self.ups = []
+
+    # ------------------------------------------------------------------ slots
+    def taken(self):
+        return self.plain_taken + len(self.shared)
+
+    def cost(self, pkg, v):
+        return 0 if (pkg[0] != "plain" and (pkg, v) in self.shared) else 1
+
+    def ctx(self, dep_id):
+        c = self.dctx.get(dep_id)
+        if c is None:
+            c = self.dctx[dep_id] = DepCtx(self.st, self.st.deployments[dep_id])
+        return c
+
+    def add(self, dep_id, pkg, v):
+        self.E.setdefault(dep_id, {})[pkg] = v
+        self.dver[dep_id] = self.dver.get(dep_id, 0) + 1
+        if pkg[0] == "plain":
+            self.plain_taken += 1
+        else:
+            self.shared.add((pkg, v))
+        self.ups.append({"deployment_id": dep_id, "ecosystem": pkg[0], "package": pkg[1],
+                         "version": self.st.rel_text[pkg][v]})
+
+    def check_time(self):
+        if time.monotonic() > self.deadline:
+            raise _Stop()
+
+    # ------------------------------------------------------------------ rule 3
+    def valid(self, dc, X):
+        """Rule 3's new sentence for the upgrades X (package -> version key) of one deployment:
+        after they are carried out together every requirement of an upgraded package holds
+        and so does every requirement on an upgraded package."""
+        rr = self.st.rel_req
+        R = dc.R
+        for p, kp in X.items():
+            for (q, lo, hi) in rr.get((p, kp), ()):
+                vq = X.get(q)
+                if vq is None:
+                    vq = R.get(q)
+                    if vq is None:
+                        return False
+                if not _in_range(vq, lo, hi):
+                    return False
+        rev = dc.rev
+        for q, kq in X.items():
+            for (p, lo, hi) in rev.get(q, ()):
+                if p not in X and not _in_range(kq, lo, hi):
+                    return False
+        return True
+
+    # ----------------------------------------------------------- single upgrade
+    def attempt(self, c):
+        """The version the walk moves the exposure's package to, or None (passed over)."""
+        dep_id, pkg, safe, i = c[1], c[3], c[4], c[5]
+        E = self.E.get(dep_id)
+        if E is not None and pkg in E:
+            return None
+        dc = self.ctx(dep_id)
+        taken = self.taken()
+        slots = self.slots
+        nonplain = pkg[0] != "plain"
+        shared = self.shared
+        dv = self.dver.get(dep_id, 0)
+        for j in range(i, len(safe)):
+            v = safe[j]
+            if taken >= slots and not (nonplain and (pkg, v) in shared):
+                continue
+            if dc.simple:
+                return v
+            if (dep_id, dv, pkg, v) in self.invalid:
+                continue
+            X = dict(E) if E else {}
+            X[pkg] = v
+            if self.valid(dc, X):
+                return v
+            self.invalid.add((dep_id, dv, pkg, v))
+        return None
+
+    # ------------------------------------------------------------------- sets
+    def _set_context(self, dep_id, dc):
+        """Per deployment and plan state: candidate versions of every package it runs and the
+        bounds that tell versions apart."""
+        dv = self.dver.get(dep_id, 0)
+        if dc.set_ver == dv:
+            return
+        st = self.st
+        rr = st.rel_req
+        cands = {}
+        bounds = {}
+        for p, k in dc.R.items():
+            vs = st.rel_sorted.get(p, ())
+            yanked = st.yanked
+            cs = [v for v in vs[bisect.bisect_right(vs, k):] if (p, v) not in yanked]
+            cands[p] = cs
+        for p, k in dc.R.items():
+            for key in [k] + cands[p]:
+                for (q, lo, hi) in rr.get((p, key), ()):
+                    b = bounds.setdefault(q, set())
+                    if lo is not None:
+                        b.add(lo)
+                    if hi is not None:
+                        b.add(hi)
+        dc.cands = cands
+        dc.bounds = {q: sorted(b) for q, b in bounds.items()}
+        dc.set_ver = dv
+
+    def find_set(self, c):
+        """The best set of further upgrades of the exposure's deployment that closes the
+        exposure and that rule 3 allows together with the plan's upgrades (and the slots),
+        as {package: version key}; None when there is none; False when the search was
+        given up."""
+        dep_id, adv, pkg, safe = c[1], c[2], c[3], c[4]
+        dc = self.ctx(dep_id)
+        E = self.E.get(dep_id) or {}
+        if pkg in E:
+            return None
+        budget = self.slots - self.taken()
+        if budget < 0:
+            return None
+        self._set_context(dep_id, dc)
+        st = self.st
+        rr = st.rel_req
+        R = dc.R
+        cands = dc.cands
+        bounds = dc.bounds
+        shared = self.shared
+        req_in_R = [p for p in R if p in st.req_pkgs]
+
+        # versions of a package that nothing can tell apart are one choice (the oldest)
+        reps_cache = {}
+
+        def reps(p):
+            r = reps_cache.get(p)
+            if r is not None:
+                return r
+            seen = set()
+            r = []
+            b = bounds.get(p, ())
+            for v in cands[p]:
+                reqs = rr.get((p, v), ())
+                ok = True
+                for (q, lo, hi) in reqs:
+                    qv = E.get(q)
+                    if q not in R or (qv is not None and not _in_range(qv, lo, hi)):
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                is_safe = None
+                if p == pkg:
+                    is_safe = not adv.contains(v)
+                key = (bisect.bisect_right(b, v), reqs,
+                       v if (p[0] != "plain" and (p, v) in shared) else None, is_safe)
+                if key in seen:
+                    continue
+                seen.add(key)
+                r.append((v, reqs, 0 if key[2] is not None else 1))
+            reps_cache[p] = r
+            return r
+
+        def violations(X):
+            out = []
+            for p in req_in_R:
+                kp = X.get(p)
+                pc = kp is not None
+                if kp is None:
+                    kp = R[p]
+                for (q, lo, hi) in rr.get((p, kp), ()):
+                    qv = X.get(q)
+                    if qv is None:
+                        if not pc:
+                            continue
+                        qv = R.get(q)
+                        if qv is None:
+                            out.append((p, q, lo, hi))
+                            continue
+                        if not _in_range(qv, lo, hi):
+                            out.append((p, q, lo, hi))
+                    elif not _in_range(qv, lo, hi):
+                        out.append((p, q, lo, hi))
+            return out
+
+        nodes = [0]
+        free = [p for p in R if p not in E]
+        best = [None]
+        hit = [False]
+
+        def search(k):
+            seen_sets = set()
+
+            def rec(assign, newslots):
+                nodes[0] += 1
+                if nodes[0] > SEARCH_NODES or (nodes[0] & 63) == 0 and time.monotonic() > self.deadline:
+                    raise _Stop()
+                ident = frozenset(assign.items())
+                if ident in seen_sets:
+                    return
+                seen_sets.add(ident)
+                X = dict(E)
+                X.update(assign)
+                viol = violations(X)
+                if not viol:
+                    key = (newslots, tuple(sorted(assign.items())))
+                    if best[0] is None or key < best[0][0]:
+                        best[0] = (key, dict(assign))
+                    return
+                if len(assign) >= k:
+                    hit[0] = True
+                    return
+                # repair the violation with the fewest ways out
+                choice = None
+                for (p, q, lo, hi) in viol:
+                    opts = []
+                    if q in R and q not in E and q not in assign:
+                        for (v, _reqs, cst) in reps(q):
+                            if _in_range(v, lo, hi):
+                                opts.append((q, v, cst))
+                    if p not in E and p not in assign:
+                        for (v, _reqs, cst) in reps(p):
+                            opts.append((p, v, cst))
+                    if choice is None or len(opts) < len(choice):
+                        choice = opts
+                        if not opts:
+                            break
+                for (p, v, cst) in choice:
+                    if newslots + cst > budget:
+                        continue
+                    assign[p] = v
+                    try:
+                        rec(assign, newslots + cst)
+                    finally:
+                        del assign[p]
+
+            for (v, _reqs, cst) in reps(pkg):
+                if adv.contains(v) or cst > budget:
+                    continue
+                rec({pkg: v}, cst)
+
+        # the exposure's package must have at least one version that closes it
+        if pkg not in R or not any(not adv.contains(v) for v in cands[pkg]):
+            return None
+        try:
+            for k in range(1, len(free) + 1):
+                hit[0] = False
+                search(k)
+                if best[0] is not None:
+                    return best[0][1]
+                if not hit[0]:
+                    return None
+        except _Stop:
+            return False
+        return None
+
+    # -------------------------------------------------------------------- run
+    def run(self, cands):
+        n = len(cands)
+        by_dep = {}
+        for idx, c in enumerate(cands):
+            by_dep.setdefault(c[1], []).append(idx)
+        while True:
+            i = 0
+            while i < n:
+                self.check_time()
+                c = cands[i]
+                v = self.attempt(c)
+                if v is None:
+                    i += 1
+                    continue
+                dep_id = c[1]
+                self.add(dep_id, c[3], v)
+                # earlier exposures of other deployments stay passed over: slots only fill up
+                # and only a deployment's own upgrades change what rule 3 allows it
+                earlier = [j for j in by_dep[dep_id] if j < i]
+                i = min(earlier) if earlier else i + 1
+            # a full walk adds nothing: the first exposure that a set of upgrades would close
+            progressed = False
+            for c in cands:
+                self.check_time()
+                dep_id, adv, pkg = c[1], c[2], c[3]
+                E = self.E.get(dep_id)
+                if E is not None and pkg in E:
+                    continue
+                dc = self.ctx(dep_id)
+                if dc.simple:
+                    continue            # a set can only be one upgrade: the walk tried it
+                fkey = (dep_id, self.dver.get(dep_id, 0), pkg, adv.id)
+                state = (self.plain_taken, len(self.shared))
+                if self.set_fail.get(fkey) in (state, "dead"):
+                    continue
+                found = self.find_set(c)
+                if found is None:
+                    # a budget that cannot bind (a slot for every package) makes a failure final
+                    self.set_fail[fkey] = "dead" if self.slots - self.taken() >= len(dc.R) else state
+                    continue
+                if found is False:
+                    self.set_fail[fkey] = state
+                    continue
+                for p, v in sorted(found.items()):
+                    self.add(dep_id, p, v)
+                progressed = True
+                break
+            if not progressed:
+                return
+
+
 def make_plan(st, day, slots):
+    deadline = time.monotonic() + TIME_BUDGET
     cands = []
     for dep, adv, ex, safe, i in _closing_candidates(st, day):
-        cands.append((-weight(dep.criticality, adv, ex, day), dep.id, adv.id, adv.package, safe, i))
-    cands.sort(key=lambda c: c[:3])
-
-    used_pairs = set()      # (deployment id, package) that already have an upgrade
-    shared = set()          # (package, version key) of the non-plain slots taken
-    plain_taken = 0
-    ups = []
-    for _w, dep_id, _aid, pkg, safe, i in cands:
-        if (dep_id, pkg) in used_pairs:
-            continue
-        taken = plain_taken + len(shared)
-        chosen = None
-        if pkg[0] == "plain":
-            if taken < slots:
-                chosen = safe[i]
-        else:
-            for j in range(i, len(safe)):
-                if (pkg, safe[j]) in shared or taken < slots:
-                    chosen = safe[j]
-                    break
-        if chosen is None:
-            continue                                  # passed over; the walk goes on
-        used_pairs.add((dep_id, pkg))
-        if pkg[0] == "plain":
-            plain_taken += 1
-        else:
-            shared.add((pkg, chosen))
-        ups.append({"deployment_id": dep_id, "ecosystem": pkg[0], "package": pkg[1],
-                    "version": st.rel_text[pkg][chosen]})
+        cands.append((-weight(dep.criticality, adv, ex.fix_by, day), dep.id, adv, adv.package,
+                      safe, i))
+    cands.sort(key=lambda c: (c[0], c[1], c[2].id))
+    plan = Plan(st, day, slots, deadline)
+    try:
+        plan.run(cands)
+    except _Stop:
+        pass
+    ups = plan.ups
     ups.sort(key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"]))
     return ups

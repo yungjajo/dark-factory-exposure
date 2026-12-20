@@ -17,7 +17,7 @@ from .state import State, fingerprint
 from .store import Store
 from .validate import (
     ID_RE, Invalid, check_fields, fail, idem_key_valid, parse_json, parse_ranges,
-    parse_version, req_criticality, req_day, req_ecosystem, req_ecosystem_value, req_id, req_int,
+    parse_requires, parse_version, req_criticality, req_day, req_ecosystem, req_ecosystem_value, req_id, req_int,
     req_package, req_token, req_windows,
 )
 
@@ -258,17 +258,24 @@ class Service(object):
     # ------------------------------------------------------------- releases
     def _do_releases(self, st, caller, kind, ids, body, body_error, headers, query):
         def validate(b):
-            check_fields(b, ("package", "version", "day"), ("ecosystem",))
+            check_fields(b, ("package", "version", "day"), ("ecosystem", "requires"))
             eco = req_ecosystem(b)
             pkg = req_package(b["package"])
-            return (eco, pkg, parse_version(eco, b["version"]), b["version"], req_day(b["day"]))
+            key = parse_version(eco, b["version"])
+            day = req_day(b["day"])
+            req_out = []
+            if "requires" in b:
+                req_out, _ = parse_requires(eco, pkg, b["requires"])
+            return (eco, pkg, key, b["version"], day, req_out)
 
         def run(p):
-            eco, pkg, key, text, day = p
+            eco, pkg, key, text, day, req_out = p
             if st.is_released((eco, pkg), key):
                 raise Refusal(409, "already_released", "package and version already released")
-            return ({"t": "release", "eco": eco, "package": pkg, "version": text, "day": day}, 201,
-                    {"release": {"ecosystem": eco, "package": pkg, "version": text, "day": day}})
+            return ({"t": "release", "eco": eco, "package": pkg, "version": text, "day": day,
+                     "requires": req_out}, 201,
+                    {"release": {"ecosystem": eco, "package": pkg, "version": text, "day": day,
+                                 "requires": req_out}})
 
         return self._mutate(st, caller, "POST", "/releases", body, body_error, headers, validate, run)
 
@@ -378,7 +385,35 @@ class Service(object):
 
     def _do_get_deployment(self, st, caller, kind, ids, body, body_error, headers, query):
         dep = self._dep_or_404(st, ids[0], kind, caller)
+        as_of = None
+        if query:
+            params = self._params(query, ("as_of",))
+            if "as_of" in params:
+                as_of = self._as_of(st, params["as_of"])
+        if as_of is not None and as_of < st.highest:
+            return 200, json.dumps({"deployment": st.dep_view_at(dep, as_of)})
         return 200, json.dumps({"deployment": st.dep_view(dep)})
+
+    @staticmethod
+    def _params(query, known):
+        """Known query parameters -> value; a repeated one is 422."""
+        out = {}
+        for k, v in parse_qsl(query, keep_blank_values=True):
+            if k in known:
+                if k in out:
+                    fail("repeated query parameter")
+                out[k] = v
+        return out
+
+    @staticmethod
+    def _as_of(st, text):
+        """as_of: a day from the lowest the state can show to the highest accepted day."""
+        if not re.fullmatch(r"[0-9]{1,1000}", text):
+            fail("as_of must be a day")
+        day = int(text)
+        if day > st.highest or day < st.floor:
+            fail("as_of must be a day from %d to %d" % (st.floor, st.highest))
+        return day
 
     def _do_scans(self, st, caller, kind, ids, body, body_error, headers, query):
         dep = self._dep_or_404(st, ids[0], kind, caller)
@@ -446,7 +481,7 @@ class Service(object):
     def _do_exposures(self, st, caller, kind, ids, body, body_error, headers, query):
         params = {}
         for k, v in parse_qsl(query, keep_blank_values=True):
-            if k in ("deployment_id", "limit", "after", "ecosystem"):
+            if k in ("deployment_id", "limit", "after", "ecosystem", "as_of"):
                 if k in params:
                     # a repeated parameter: its 404/422 is decided below, in order
                     params[k] = (params[k][0], True)
@@ -474,11 +509,22 @@ class Service(object):
         eco = None
         if "ecosystem" in params:
             eco = req_ecosystem_value(params["ecosystem"][0], "ecosystem")
+        as_of = None
+        if "as_of" in params:
+            as_of = self._as_of(st, params["as_of"][0])
         team = caller[5:] if kind == "team" else None
-        rows, more = st.list_exposures(team, dep_filter, limit, after, eco)
+        if as_of is not None and as_of < st.highest:
+            rows, more = st.list_exposures_at(as_of, team, dep_filter, limit, after, eco)
+        else:
+            rows, more = st.list_exposures(team, dep_filter, limit, after, eco)
         return 200, json.dumps({"exposures": rows, "has_more": more})
 
     def _do_summary(self, st, caller, kind, ids, body, body_error, headers, query):
+        params = self._params(query, ("as_of",)) if query else {}
+        if "as_of" in params:
+            as_of = self._as_of(st, params["as_of"])
+            if as_of < st.highest:
+                return 200, json.dumps(st.summary_at(as_of))
         return 200, json.dumps(st.summary())
 
     # ---------------------------------------------------------------- plans
