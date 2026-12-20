@@ -80,7 +80,7 @@ class Durability(unittest.TestCase):
         self.assertEqual(call("POST", "/releases", FEED, rb, key=k1)[:2], r1[:2])
         self.assertEqual(call("POST", "/plans", OPS, pb, key=k2)[:2], r2[:2])
         self.assertEqual(err_code(post("/plans", OPS, {"day": top + 2, "slots": 1})[1]), "already_planned")
-        self.assertEqual(err_code(post("/releases", FEED, dict(rb, requires=[]))[1]), "already_released")
+        self.assertEqual(err_code(post("/releases", FEED, dict(rb, requires=[], day=top + 2))[1]), "already_released")
         self.assertEqual(err_code(release("zz", "1.0.0", 0)[1]), "stale_time")
         # as_of ceiling survived: highest = top+2
         self.assertEqual(get("/summary?as_of=%d" % (top + 2), OPS)[0], 200)

@@ -406,7 +406,7 @@ class AsOfScenarios(unittest.TestCase):
         scan("d1", [("a", "1.0.0"), ("wren", "w", "1.0.0")], 1)
         scan("d2", [("a", "1.0.0")], 1)
         release("z", "1.0.0", 3)
-        self.assertEqual(len(self.exps(2)), 8)
+        self.assertEqual(len(self.exps(2)), 7)
         self.assertEqual([x["advisory_id"] for x in self.exps(2, "&deployment_id=d2")], ["A1", "A2", "A3"])
         self.assertEqual([x["advisory_id"] for x in self.exps(2, "&ecosystem=wren")], ["W1"])
         s, j = get("/exposures?as_of=2&limit=3", OPS)

@@ -185,9 +185,9 @@ class ViaGraphs(unittest.TestCase):
             j = expos(tok, "?limit=100" + qs)
             self.assertEqual([x["via"] for x in j["exposures"]], [["a"]], (tok, qs))
         # the field is a list even when empty
-        rel("c", "1.0.0", [req("d")])
-        rel("d", "1.0.0", [req("c")])
-        adv_all("plain", "c", "A2")
+        rel("c", "1.0.0", [req("d")], day=1)
+        rel("d", "1.0.0", [req("c")], day=1)
+        adv_all("plain", "c", "A2", day=1)
         scan("d1", [("c", "1.0.0"), ("d", "1.0.0")], 2)
         self.assertEqual([x["via"] for x in expos()["exposures"]], [[]])
 

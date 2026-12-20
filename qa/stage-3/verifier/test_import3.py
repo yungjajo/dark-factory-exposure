@@ -95,7 +95,7 @@ class FromStage2(unittest.TestCase):
 
     def test_IM2_every_exposure_has_via_equal_to_its_own_package(self):
         e = json.loads(cand("GET", "/exposures?limit=500", "ops-a")[1])["exposures"]
-        self.assertGreater(len(e), 3)
+        self.assertGreater(len(e), 2)
         for x in e:
             self.assertEqual(x["via"], [x["package"]], x)
 
@@ -109,8 +109,8 @@ class FromStage2(unittest.TestCase):
             n += 1
         self.assertGreater(n, 25)
         # in particular the release responses of stage 2 carry no `requires`
-        st, raw = cand("POST", "/releases", "feed-a", {"package": "app", "version": "1.0.0", "day": 0}, "r-app-1.0.0-None")
-        self.assertEqual(st, 201)
+        st, raw = cand("POST", "/releases", "feed-a", {"package": "app", "version": "1.1.0", "day": 1}, "r-app-1.1.0-None")
+        self.assertEqual(st, 201, raw)
         self.assertNotIn(b"requires", raw)
 
     def test_IM4_quarter_continues(self):

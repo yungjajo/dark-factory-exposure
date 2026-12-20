@@ -39,7 +39,7 @@ class Requires(unittest.TestCase):
         r = [req("libz", "1.0.0-rc.1+b5", "2.0.0+x")]
         s, j = rel("a1", "1.0.0", r, eco="wren")
         self.assertEqual((s, j["release"]["requires"], j["release"]["ecosystem"]), (201, r, "wren"))
-        r = [req("libz", "1!0.3", "2.0rc1")]
+        r = [req("libz", "2.0rc1", "1!0.3")]
         s, j = rel("a2", "1.0", r, eco="heron")
         self.assertEqual((s, j["release"]["requires"]), (201, r))
         r = [req("libz", "2:0.9~rc1-1", "1.10+dfsg.1")]     # epoch 2 > epoch 0: introduced is NEWER than fixed
@@ -62,7 +62,7 @@ class Requires(unittest.TestCase):
         ok = req("libz", "1.0.0", "2.0.0")
         cases = {
             "11 entries": [req("q%d" % i, "1.0.0", "2.0.0") for i in range(11)],
-            "own package": [req("self", "1.0.0", "2.0.0")],
+            "own package": [req("rp", "1.0.0", "2.0.0")],
             "same package twice": [req("libz", "1.0.0", "2.0.0"), req("libz", "1.5.0", "3.0.0")],
             "same package twice identical": [ok, ok],
             "requires null": None,
@@ -90,8 +90,9 @@ class Requires(unittest.TestCase):
             "second entry invalid": [ok, req("other", "x", None)],
         }
         for name, r in cases.items():
-            s, j = rel("rp", "1.0.0", r)
-            self.assertEqual((s, err_code(j)), (422, "validation_failed"), name)
+            with self.subTest(name):
+                s, j = rel("rp", "1.0.0", r)
+                self.assertEqual((s, err_code(j)), (422, "validation_failed"), name)
         # nothing was released by any of them
         self.assertEqual(rel("rp", "1.0.0", [])[0], 201)
 
@@ -175,7 +176,7 @@ class Requires(unittest.TestCase):
         # required package absent / out of range: scans and releases are still accepted
         rel("a", "1.0.0", [req("libz", "1.0.0", "2.0.0")])
         self.assertEqual(scan("d1", [("a", "1.0.0")], 1)[0], 200)
-        release("libz", "5.0.0")
+        release("libz", "5.0.0", 1)
         self.assertEqual(scan("d1", [("a", "1.0.0"), ("libz", "5.0.0")], 2)[0], 200)
 
 

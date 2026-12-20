@@ -130,7 +130,7 @@ class Syntax(unittest.TestCase):
 
     def test_V7_missing_ecosystem_is_plain_and_echoed(self):
         s, j = release("p", "1.0.0")
-        self.assertEqual((s, j["release"]), (201, {"ecosystem": "plain", "package": "p", "version": "1.0.0", "day": 0}))
+        self.assertEqual((s, j["release"]), (201, {"ecosystem": "plain", "package": "p", "version": "1.0.0", "day": 0, "requires": []}))  # stage 3 adds requires
         self.assertEqual(release("p", "1.0.0", eco="plain")[0], 409)
         s, j = advisory("A1", "p", [rng(None, "2.0.0")], eco=None)
         self.assertEqual(s, 201)
@@ -304,7 +304,7 @@ class Sameness(unittest.TestCase):
         scan("d1", [("heron", "lib", "1.0.0")], 1)
         e = expos()["exposures"]
         self.assertEqual([(x["ecosystem"], x["version"]) for x in e], [("heron", "1.0.0")])
-        self.assertEqual(set(e[0]), {"deployment_id", "advisory_id", "ecosystem", "package", "version", "opened_day", "fix_by", "exploited", "overdue"})
+        self.assertEqual(set(e[0]), {"deployment_id", "advisory_id", "ecosystem", "package", "version", "opened_day", "fix_by", "exploited", "overdue", "via"})  # stage 3 adds via
         # re-scan with another spelling: same exposure (opened_day unchanged), text updated
         scan("d1", [("heron", "lib", "0!1.0")], 3)
         e2 = expos()["exposures"]
