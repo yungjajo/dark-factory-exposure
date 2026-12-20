@@ -163,3 +163,91 @@ class TestPlantedChains(unittest.TestCase):
                 ups = {u["package"]: u["version"] for u in r.body["plan"]["upgrades"]}
                 self.assertEqual(ups.get("libz"), "1.1.0", (seed, total, "packages", round(dt, 2), "s: rule 4, a closing set exists"))
                 self.assertEqual(len(ups), total, (seed, "every package of the planted set moves"))
+
+
+class TestNoStaleSetMemory(unittest.TestCase):
+    """A planner that remembers 'no closing set' between plans must forget it whenever slots, releases, yanks, scans or
+    freezes could change the answer (rule 4 is judged per plan, stage-3.md "Plans")."""
+
+    def world(self, with_worker2=True):
+        reset(base_reset(deployments=[{"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": list(range(7))},
+                                      {"deployment_id": "d2", "team_id": "t1", "criticality": 3, "windows": list(range(7))}]))
+        for v in ("1.0.0", "1.1.0", "2.0.0"):
+            assert release("libz", v, 0).status == 201
+        assert release("api", "1.0.0", 0, requires=[R("libz", None, "1.1.0")]).status == 201
+        assert release("api", "2.0.0", 0, requires=[R("libz", "1.1.0", None)]).status == 201
+        assert release("worker", "1.0.0", 0, requires=[R("libz", None, "1.1.0")]).status == 201
+        if with_worker2:
+            assert release("worker", "2.0.0", 0, requires=[R("libz", "1.1.0", "2.0.0")]).status == 201
+        assert advisory("A1", "libz", [{"introduced": None, "fixed": "1.1.0"}], 80, 1).status == 201
+        ents = [("libz", "1.0.0"), ("api", "1.0.0"), ("worker", "1.0.0")]
+        assert scan("d1", 2, ents).status == 200
+
+    def ups(self, day, slots):
+        r = plan(day, slots)
+        self.assertEqual(r.status, 201, r)
+        return sorted((u["deployment_id"], u["package"], u["version"]) for u in r.body["plan"]["upgrades"])
+
+    FULL = [("d1", "api", "2.0.0"), ("d1", "libz", "1.1.0"), ("d1", "worker", "2.0.0")]
+
+    def test_too_few_slots_then_enough(self):
+        self.world()
+        self.assertEqual(self.ups(7, 2), [])
+        self.assertEqual(self.ups(8, 0), [])
+        self.assertEqual(self.ups(9, 1), [])
+        self.assertEqual(self.ups(10, 3), self.FULL)
+        self.assertEqual(self.ups(11, 2), [])
+        self.assertEqual(self.ups(12, 1000), self.FULL)
+
+    def test_a_release_creates_the_set(self):
+        self.world(with_worker2=False)
+        self.assertEqual(self.ups(7, 100), [])
+        self.assertEqual(self.ups(8, 100), [])
+        assert release("worker", "2.0.0", 8, requires=[R("libz", "1.1.0", "2.0.0")]).status == 201
+        self.assertEqual(self.ups(9, 100), self.FULL)
+
+    def test_a_yank_removes_the_set_and_a_scan_restores_nothing_else(self):
+        self.world()
+        self.assertEqual(self.ups(7, 100), self.FULL)
+        assert yank("worker", "2.0.0", 7).status == 200
+        self.assertEqual(self.ups(8, 100), [])
+        assert release("worker", "2.1.0", 8, requires=[R("libz", "1.1.0", None)]).status == 201
+        self.assertEqual(self.ups(9, 100), [("d1", "api", "2.0.0"), ("d1", "libz", "1.1.0"), ("d1", "worker", "2.1.0")])
+
+    def test_a_scan_changes_what_a_set_needs(self):
+        self.world()
+        self.assertEqual(self.ups(7, 100), self.FULL)
+        assert scan("d1", 7, [("libz", "1.0.0"), ("api", "2.0.0"), ("worker", "1.0.0")]).status == 200   # api already new:
+        # api 2.0.0 requires libz >= 1.1.0, which does not hold (libz 1.0.0): the deployment is already inconsistent
+        r = self.ups(8, 100)
+        self.assertIn(("d1", "libz", "1.1.0"), r)
+        assert scan("d1", 8, [("libz", "1.1.0"), ("api", "2.0.0"), ("worker", "2.0.0")]).status == 200
+        self.assertEqual(self.ups(9, 100), [])    # nothing open
+
+    def test_a_freeze_blocks_and_a_later_day_does_not(self):
+        self.world()
+        assert freeze("d1", 7, 8, 6 + 1).status == 201
+        self.assertEqual(self.ups(7, 100), [])
+        self.assertEqual(self.ups(8, 100), [])
+        self.assertEqual(self.ups(9, 100), self.FULL)
+
+    def test_a_second_deployment_scanned_later_is_still_searched(self):
+        self.world()
+        self.assertEqual(self.ups(7, 2), [])
+        assert scan("d2", 7, [("libz", "1.0.0"), ("api", "1.0.0"), ("worker", "1.0.0")]).status == 200
+        self.assertEqual(self.ups(8, 2), [])
+        got = self.ups(9, 100)
+        self.assertEqual(got, sorted(self.FULL + [("d2", "api", "2.0.0"), ("d2", "libz", "1.1.0"), ("d2", "worker", "2.0.0")]))
+
+
+class TestSlotsThenMore(unittest.TestCase):
+    def test_small_slots_first_then_plenty(self):
+        build(10)       # libz + 10 clients (VARIANTS from env): a closing set needs 11 plain slots
+        for day, slots, want in ((7, 5, False), (8, 10, False), (9, 11, True), (10, 3, False), (11, 1000, True)):
+            r = plan(day, slots)
+            ups = {u["package"]: u["version"] for u in r.body["plan"]["upgrades"]}
+            self.assertEqual("libz" in ups, want, (day, slots, len(ups)))
+            if want:
+                self.assertEqual(len(ups), 11)
+            else:
+                self.assertEqual(ups, {})
