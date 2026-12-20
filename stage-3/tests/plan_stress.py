@@ -71,7 +71,7 @@ def main():
             pr.enable()
             st, b = call("POST", "/plans", "O", {"day": day, "slots": SLOTS})
             pr.disable()
-            pstats.Stats(pr).sort_stats("cumulative").print_stats(14)
+            pstats.Stats(pr).sort_stats(os.environ.get("SORT", "cumulative")).print_stats(25)
         else:
             st, b = call("POST", "/plans", "O", {"day": day, "slots": SLOTS})
         dt = time.time() - t0

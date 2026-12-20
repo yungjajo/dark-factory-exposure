@@ -195,29 +195,31 @@ class Plan(object):
 
     # ------------------------------------------------------------------- sets
     def _set_context(self, dep_id, dc):
-        """Per deployment: candidate versions of every package it runs and the bounds that tell
-        versions apart (neither depends on the plan's upgrades)."""
+        """Per deployment: candidate versions of every package it runs and the ranges that
+        requirements of its packages (every version they could move to) set on each package
+        (neither depends on the plan's upgrades)."""
         if dc.set_ver is not None:
             return
         st = self.st
         rr = st.rel_req
+        yanked = st.yanked
+        req_pkgs = st.req_pkgs
         cands = {}
-        bounds = {}
+        reqs_on = {}
         for p, k in dc.R.items():
             vs = st.rel_sorted.get(p, ())
-            yanked = st.yanked
             cs = [v for v in vs[bisect.bisect_right(vs, k):] if (p, v) not in yanked]
             cands[p] = cs
-        for p, k in dc.R.items():
-            for key in [k] + cands[p]:
-                for (q, lo, hi) in rr.get((p, key), ()):
-                    b = bounds.setdefault(q, set())
-                    if lo is not None:
-                        b.add(lo)
-                    if hi is not None:
-                        b.add(hi)
+            if p in req_pkgs:
+                for key in [k] + cs:
+                    for (q, lo, hi) in rr.get((p, key), ()):
+                        lst = reqs_on.get(q)
+                        if lst is None:
+                            lst = reqs_on[q] = []
+                        lst.append(lo)
+                        lst.append(hi)
         dc.cands = cands
-        dc.bounds = {q: sorted(b) for q, b in bounds.items()}
+        dc.bounds = reqs_on          # package -> bounds (None among them), sorted on first use
         dc.set_ver = True
 
     def find_set(self, c):
@@ -256,6 +258,8 @@ class Plan(object):
             seen = set()
             r = []
             b = bounds.get(p, ())
+            if type(b) is list:
+                b = bounds[p] = tuple(sorted(set(x for x in b if x is not None)))
             for v in cands[p]:
                 reqs = rr.get((p, v), ())
                 ok = True
@@ -436,6 +440,12 @@ class Plan(object):
                     continue
                 if self.ctx(dep_id).simple:
                     continue            # a set can only be one upgrade: the walk tried it
+                if self.plain_taken + len(self.shared) >= self.slots and (
+                        pkg[0] == "plain" or pkg not in self.shared_by_pkg):
+                    # no slot left and nothing to join for this package: it may get one later
+                    if pkg[0] != "plain":
+                        blocked_by.setdefault(pkg, set()).add(i)
+                    continue
                 STATS["set_searches"] += 1
                 found, blockers = self.find_set(c)
                 if found is None:

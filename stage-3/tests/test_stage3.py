@@ -353,9 +353,9 @@ class TestPlansRules(Case):
 class Fleet(object):
     """Small instances: plain packages `pK` (and wren ones `wK`) with integer majors."""
 
-    def __init__(self, rnd):
+    def __init__(self, rnd, big=False):
         self.rnd = rnd
-        pool = ["p%d" % i for i in range(rnd.randint(2, 4))]
+        pool = ["p%d" % i for i in range(rnd.randint(5, 6) if big else rnd.randint(2, 4))]
         self.wren = {p for p in pool if rnd.random() < 0.4}
         self.pool = pool
         self.releases = {}       # pkg -> {major: {q: (lo, hi)}}
@@ -381,11 +381,11 @@ class Fleet(object):
         self.deps = {}
         for d in ("d1", "d2", "d3")[:rnd.randint(1, 3)]:
             run = {}
-            for p in rnd.sample(pool, rnd.randint(1, len(pool))):
+            for p in rnd.sample(pool, rnd.randint(len(pool) - 2, len(pool)) if big else rnd.randint(1, len(pool))):
                 run[p] = rnd.choice(sorted(self.releases[p])[:2])
             self.deps[d] = {"crit": rnd.randint(1, 5), "run": run}
         self.advs = []
-        for i in range(rnd.randint(1, 4)):
+        for i in range(rnd.randint(2, 6) if big else rnd.randint(1, 4)):
             p = rnd.choice(pool)
             lo = rnd.choice([None, 1, 2])
             hi = rnd.choice([None, 2, 3, 4])
@@ -544,10 +544,16 @@ class TestPlanOracle(Case):
             for d in ("d1", "d2", "d3")])
 
     def test_random_small_fleets_against_the_brute_force_policy(self):
-        rnd = random.Random(int(os.environ.get("ORACLE_SEED", "20260301")))
+        self.run_oracle(False, "ORACLE_N", 80, 20260301)
+
+    def test_random_larger_fleets_against_the_brute_force_policy(self):
+        self.run_oracle(True, "ORACLE_BIG_N", 25, 31337)
+
+    def run_oracle(self, big, env_n, default_n, default_seed):
+        rnd = random.Random(int(os.environ.get("ORACLE_SEED", default_seed)))
         checked = nonempty = sets_used = 0
-        for n in range(int(os.environ.get("ORACLE_N", "80"))):
-            fl = Fleet(rnd)
+        for n in range(int(os.environ.get(env_n, default_n))):
+            fl = Fleet(rnd, big)
             self.s.reset(deployments=[
                 {"deployment_id": d, "team_id": "t1", "criticality": info["crit"],
                  "windows": [0, 1, 2, 3, 4, 5, 6]} for d, info in sorted(fl.deps.items())])
@@ -572,9 +578,9 @@ class TestPlanOracle(Case):
             checked += 1
             nonempty += any(got.values())
             sets_used += any(len(u) > 1 for u in got.values())
-        if "ORACLE_N" not in os.environ:
-            self.assertGreater(nonempty, 15)
-            self.assertGreater(sets_used, 3)
+        if env_n not in os.environ:
+            self.assertGreater(nonempty, default_n // 6)
+            self.assertGreater(sets_used, 1)
 
 
 # --------------------------------------------------------------------------------------

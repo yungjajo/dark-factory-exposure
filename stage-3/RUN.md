@@ -157,6 +157,16 @@ Stage-1/2 assumptions A1-A11 below still hold. Stage 3 adds:
 
 ## Limits observed (stage 3 maximum volume, local subprocess, one run)
 
-Measured with `tests/loadtest.py` (300 deployments × 30 packages over four ecosystems, 3,000
-releases each requiring up to six other packages, 600 advisories, 20 yanks, ~43 freezes, 180
-plans of 40 slots): see the numbers recorded in the READY_FOR_REVIEW message of the revision.
+`tests/loadtest.py`: 300 deployments × 30 packages over four ecosystems, 3,000 releases each
+requiring up to six other packages of its ecosystem, 600 advisories, 20 yanks, ~43 freezes,
+180 plans of 40 slots with the upgrades carried out (about 25,000 open exposures on day 1):
+slowest plan ≈ 0.69 s (the planner stops searching at 0.6 s, see A17; none did), slowest
+`GET /exposures?limit=500&as_of=` ≈ 0.17 s the first time a past day is read (≈ 0.02 s after),
+`GET /summary?as_of=` and `GET /deployments/{id}?as_of=` < 0.04 s, export ≈ 0.5 s, import ≈ 2.6 s,
+every other request < 0.13 s. With 50 client threads reading in a tight loop the slowest read took
+≈ 0.95 s (the clients share one Python process with the timer; a read costs ≈ 0.02 s of service time).
+`tests/memtest.py`: 300 deployments scanned on each of 180 days (54,000 scans of 30 packages) hold
+≈ 560 MiB of state in process (stage 2 held ≈ 840 MiB for the same history).
+`tests/plan_stress.py 6 40` (in process, Python 3.12): mean plan 0.37 s, none stopped by the valve;
+`plan_stress.py 10 1000` (ten requirements per release, a thousand slots): about half of the 20
+plans are stopped by the valve.
