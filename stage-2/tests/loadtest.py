@@ -1,8 +1,9 @@
 """Max-volume timing check (not part of the unit suite):  python tests/loadtest.py [BASE_URL]
 
 Without an argument it starts its own service subprocess.  It builds the section 2 maximum
-(20 teams, 300 deployments, 100 packages, 3,000 releases, 600 advisories, 30 packages per
-deployment), plans for 180 days, and reports the slowest request per kind.
+(20 teams, 300 deployments, 100 packages spread over the four ecosystems, 3,000 releases,
+600 advisories, 30 packages per deployment, some yanks and freezes), plans for 180 days, and
+reports the slowest request per kind.
 """
 import http.client
 import json
@@ -41,19 +42,21 @@ def main():
     st, _ = timed("reset", lambda: s.call("POST", "/_test/reset", {"teams": teams, "deployments": deps,
                                                                        "feed_token": "F", "scanner_token": "S", "ops_token": "O"}))
     assert st == 204
-    pkgs = ["pkg%02d" % i for i in range(100)]
+    ecos = ("plain", "wren", "heron", "crane")
+    fmt = {"plain": "%d.%d.0", "wren": "%d.%d.0", "heron": "%d.%d", "crane": "%d.%d-1"}
+    pkgs = [(ecos[i % 4], "pkg%02d" % i) for i in range(100)]
     rel = {p: [] for p in pkgs}
     n = 0
 
     def rel_worker(chunk):
-        for p, v in chunk:
-            r = timed("release", lambda: s.call("POST", "/releases", {"package": p, "version": v, "day": 0}, token="F", key="r-%s-%s" % (p, v)))
+        for (e, p), v in chunk:
+            r = timed("release", lambda: s.call("POST", "/releases", {"ecosystem": e, "package": p, "version": v, "day": 0}, token="F", key="r-%s-%s" % (p, v)))
             assert r[0] == 201, r
 
     items = []
     for p in pkgs:
         for k in range(30):
-            v = "%d.%d.%d" % (k // 10, k % 10, 0)
+            v = fmt[p[0]] % (k // 10, k % 10)
             rel[p].append(v)
             items.append((p, v))
     chunks = [items[i::8] for i in range(8)]
@@ -62,15 +65,21 @@ def main():
     [t.join() for t in ts]
     for i in range(600):
         p = rnd.choice(pkgs)
-        vs = sorted(rnd.sample(rel[p], 2), key=lambda x: tuple(map(int, x.split("."))))
+        vs = sorted(rnd.sample(rel[p], 2), key=rel[p].index)
         r = timed("advisory", lambda: s.call("POST", "/advisories", {
-            "advisory_id": "A%03d" % i, "package": p, "ranges": [{"introduced": vs[0], "fixed": vs[1]}, {"introduced": None, "fixed": rel[p][2]}],
+            "advisory_id": "A%03d" % i, "ecosystem": p[0], "package": p[1], "ranges": [{"introduced": vs[0], "fixed": vs[1]}, {"introduced": None, "fixed": rel[p][2]}],
             "severity": rnd.choice([10, 50, 80, 95]), "likelihood": rnd.randint(0, 1000), "day": 0}, token="F", key="a%d" % i))
         assert r[0] == 201, r
     for i, d in enumerate(deps):
-        run = [{"package": p, "version": rnd.choice(rel[p][:12])} for p in rnd.sample(pkgs, 30)]
+        run = [{"ecosystem": p[0], "package": p[1], "version": rnd.choice(rel[p][:12])} for p in rnd.sample(pkgs, 30)]
         r = timed("scan", lambda: s.call("POST", "/deployments/%s/scans" % d["deployment_id"], {"day": 1, "packages": run}, token="S", key="s%d" % i))
         assert r[0] == 200, r
+    for i, p in enumerate(rnd.sample(pkgs, 20)):
+        r = timed("yank", lambda: s.call("POST", "/yanks", {"ecosystem": p[0], "package": p[1], "version": rel[p][12 + i % 10], "day": 1}, token="F", key="y%d" % i))
+        assert r[0] == 200, r
+    for i in range(0, 300, 7):
+        r = timed("freeze", lambda: s.call("POST", "/freezes", {"deployment_id": deps[i]["deployment_id"], "from": 1 + i % 50, "until": 31 + i % 50 + i % 40, "day": 1}, token="O", key="f%d" % i))
+        assert r[0] == 201, r
     print("loaded in %.1fs" % (time.time() - t0))
     print("summary", timed("summary", lambda: s.call("GET", "/summary", token="O"))[1])
     r = timed("exposures500", lambda: s.call("GET", "/exposures?limit=500", token="O"))
@@ -84,11 +93,11 @@ def main():
             by.setdefault(u["deployment_id"], []).append(u)
         for dep, us in by.items():  # the team carries out the plan; the scanner reports it
             cur = s.call("GET", "/deployments/" + dep, token="O")[1]["deployment"]["packages"]
-            m = {p["package"]: p["version"] for p in cur}
+            m = {(p["ecosystem"], p["package"]): p["version"] for p in cur}
             for u in us:
-                m[u["package"]] = u["version"]
+                m[(u["ecosystem"], u["package"])] = u["version"]
             timed("scan", lambda: s.call("POST", "/deployments/%s/scans" % dep, {"day": day, "packages": [
-                {"package": k, "version": v} for k, v in sorted(m.items())]}, token="S", key="s-%s-%d" % (dep, day)))
+                {"ecosystem": k[0], "package": k[1], "version": v} for k, v in sorted(m.items())]}, token="S", key="s-%s-%d" % (dep, day)))
         if day % 30 == 0:
             print("day", day, "summary", s.call("GET", "/summary", token="O")[1])
     t = time.time()

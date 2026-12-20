@@ -1,13 +1,13 @@
-# Exposure — Stage 1: build and run
+# Exposure — Stage 2: build and run
 
 Python 3.12, **standard library only** (no runtime dependency to download or justify).
-Run all commands from this directory (`stage-1/`).
+Run all commands from this directory (`stage-2/`).
 
 ## Build and start (one command each)
 
 ```sh
-docker build -t exposure-stage1 .
-docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-stage1
+docker build -t exposure-stage2 .
+docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-stage2
 ```
 
 `GET http://localhost:8080/health` answers `200` once the journal has been replayed (`503`
@@ -30,17 +30,34 @@ mount a volume (`-v exposure-data:/data`); a plain `docker restart` / `docker ki
 ## Dev tests
 
 ```sh
-python -B -m unittest discover -s tests -v      # API, plans vs. an independent oracle, durability, import/export, concurrency
+python -B -m unittest discover -s tests -v      # API, versions, plans vs. independent oracles (stage-1 and stage-2 policy),
+                                                 # durability, import/export (incl. a real stage-1 export from ../stage-1), dashboard page
 python -B tests/loadtest.py                      # section 2 maximum volume, prints the slowest request per kind
 ```
 
 The tests start the real service as a subprocess in a temporary data dir and kill it hard
 to prove restart durability. They need nothing beyond Python 3.12.
 
-## Planner selection
+## Stage 2 at a glance
 
-`PLANNER=baseline` (default) is exactly the section 14 starting policy. `PLANNER=improved`
-selects the net-benefit selector when it is present; the hard rules 3 and 4 are identical.
+* **Ecosystems** `plain`, `wren`, `heron`, `crane` (`app/versions.py`): a package is its
+  ecosystem and name; every version is parsed and ordered by its ecosystem; "the same version"
+  means neither is older (`heron 1.0` = `1.0.0` = `0!1.0`; `wren` ignores build metadata;
+  `crane 1.02` = `1.2` = `1.2-0`). Records keep the version text as the request wrote it.
+* **Plans** count slots: upgrades of one non-`plain` package to the same version share a slot,
+  each `plain` upgrade has its own. The planner is the stage-2 starting policy (`app/planner.py`):
+  no frozen deployment, no yanked release, the oldest version that fits the remaining slots.
+* `POST /yanks` (feed), `POST /freezes` (team, ops), `GET /exposures?ecosystem=`.
+* `POST /_test/import` also takes a document exported by the stage-1 service (everything in it
+  is `plain`; previously completed responses are repeated byte for byte). Stage-2 exports are
+  format `exposure-stage2-state` version 2.
+* `GET /dashboard` (no token) serves the operations page, `/dashboard.js` and `/dashboard.css`
+  (the only files it loads; no other host). The token lives in the input only, rows are
+  written with `textContent`, and a response is only shown if it is the latest request.
+
+Browser check of the dashboard (optional; needs `pip install playwright` and a browser):
+`python tests/dashboard_smoke.py http://127.0.0.1:8080 <new-screenshot-dir>` against a running
+service.
 
 ## Assumptions (where the specification is ambiguous)
 
@@ -67,11 +84,21 @@ selects the net-benefit selector when it is present; the hard rules 3 and 4 are 
 * **A6 — JSON.** Floats (even `3.0`), booleans where integers are expected, duplicate object
   keys, `NaN`/`Infinity` and non-UTF-8 bodies are `422`. Days are unbounded exact integers.
 * **A7 — routes.** Unknown route `404 not_found`; wrong method `405 method_not_allowed`.
+* **A9 — stage-2 check order.** `POST /freezes` and `POST /yanks` follow the same order; the
+  freeze's `deployment_id` is in the body, so an unknown / another team's deployment is a
+  state check (`404`, after `422` and `stale_time`); an id that is not a valid id is `422`.
+* **A10 — duplicate scan entries.** A package listed twice is judged by ecosystem and name, so
+  `heron libz 1.0` and `heron libz 1.0.0` together are `422`; the same name in two ecosystems is fine.
+* **A11 — dashboard.** The select and both buttons are visible from the start; the fleet
+  (`summary-*`, `exposures`, rows) is hidden until `dashboard-open` succeeds and is removed again by
+  any failed read (401, 403, other status, network). `dashboard-refresh` before a successful open
+  does nothing. Choosing an ecosystem re-reads the fleet once opened.
 * **A8 — ranges.** Both `introduced` and `fixed` keys are required in every range (each may
   be `null`).
 
-## Limits observed (stage 1 maximum volume, one container)
+## Limits observed (stage 2 maximum volume, local subprocess, one run)
 
-Measured with `tests/loadtest.py` (300 deployments × 30 packages, 3,000 releases, 600
-advisories, 180 plans of 40 slots): slowest plan ≈ 0.06 s, `GET /exposures?limit=500`
-≈ 0.02 s, export ≈ 0.2 s, import ≈ 0.7 s, every other request < 0.04 s.
+Measured with `tests/loadtest.py` (300 deployments × 30 packages over four ecosystems, 3,000
+releases, 600 advisories, 20 yanks, ~43 freezes, 180 plans of 40 slots): slowest plan ≈ 0.08 s,
+`GET /exposures?limit=500` ≈ 0.003 s, export ≈ 0.5 s, import ≈ 1.7 s, every other request
+< 0.07 s.
