@@ -70,7 +70,11 @@ class TestInvalid(unittest.TestCase):
         fresh()
 
     def bad(self, requires, eco=None, name="app", ver="1.0.0", why=""):
-        r = release(name, ver, 0, eco=eco, requires=requires)
+        fresh()
+        b = {"package": name, "version": ver, "day": 0, "requires": requires}
+        if eco:
+            b["ecosystem"] = eco
+        r = post("/releases", b, FEED)   # sends `requires` even when it is null
         self.assertEqual((r.status, r.code), (422, "validation_failed"), (why, requires, r))
         # a refused release is not recorded
         ok = release(name, ver, 0, eco=eco)
@@ -79,7 +83,8 @@ class TestInvalid(unittest.TestCase):
 
     def test_R1_wrong_types(self):
         for v in (None, {}, "x", 1, True, [None], [1], ["libz"], [[]], {"package": "a", "range": {}}):
-            self.bad(v, why="type")
+            with self.subTest(requires=v):
+                self.bad(v, why="type")
 
     def test_R1_too_many(self):
         self.bad([R(f"dep{i}") for i in range(11)], why="11 entries")

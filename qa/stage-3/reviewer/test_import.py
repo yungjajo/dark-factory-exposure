@@ -160,7 +160,7 @@ class TestStage2Import(ImportBase):
     def test_R8_quarter_continues(self):
         r = release("zzz", "1.0.0", self.H - 1)
         self.assertEqual((r.status, r.code), (409, "stale_time"))
-        r = post("/plans", {"day": 7, "slots": 2}, OPS)
+        r = post("/plans", {"day": self.H, "slots": 2}, OPS)
         self.assertEqual((r.status, r.code), (409, "already_planned"))
         r = plan(self.H + 1, 5)
         self.assertEqual(r.status, 201, r)
@@ -300,7 +300,8 @@ class TestStage3RoundTrip(unittest.TestCase):
         # requires survive: the release is already released; replays exact
         r = release("app", "1.0.0", 9, requires=[req("other")])
         self.assertEqual((r.status, r.code), (409, "already_released"), r)
-        self.assertEqual(plan(4, 3).code, "already_planned")
+        self.assertEqual(plan(9, 3).code, "already_planned")
+        self.assertEqual(plan(4, 3).code, "stale_time")
         # a different export of the same state is a valid document again
         doc2 = call("GET", "/_test/export").raw
         reset(base_reset(feed_token="y"))

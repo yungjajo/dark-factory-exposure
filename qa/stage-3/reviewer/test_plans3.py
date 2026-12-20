@@ -34,6 +34,7 @@ class Env:
         return aid
 
     def scan(self, dep, pkgs, day=2):
+        pkgs = [t if len(t) == 3 else ("plain",) + tuple(t) for t in pkgs]
         r = scan(dep, day, pkgs)
         assert r.status == 200, r
         self.w.scan(dep, day, pkgs)
@@ -250,8 +251,14 @@ POOLS = {
 }
 
 
+DENSE = os.environ.get("DENSE") == "1"
+
+
 def pick_range(rnd, eco):
     vs = POOLS[eco][1]
+    if DENSE and rnd.random() < 0.7:     # half-open ranges make coordinated upgrades necessary
+        v = rnd.choice(vs[1:-1] or vs)
+        return rnd.choice([{"introduced": None, "fixed": v}, {"introduced": v, "fixed": None}])
     while True:
         a = rnd.choice([None] + vs)
         b = rnd.choice([None] + vs)
@@ -271,7 +278,7 @@ def random_world(seed):
         for pkg in pkgs:
             for v in rnd.sample(vs, rnd.randint(2, len(vs))):
                 rq = [{"package": q, "range": pick_range(rnd, eco)}
-                      for q in rnd.sample([p for p in pkgs if p != pkg], rnd.randint(0, min(2, len(pkgs) - 1)))]
+                      for q in rnd.sample([p for p in pkgs if p != pkg], rnd.randint(1 if DENSE else 0, min(3 if DENSE else 2, len(pkgs) - 1)))]
                 env.rel(pkg, v, rq, eco=eco)
     for _ in range(rnd.randint(1, 4)):
         eco = rnd.choice(ecos)

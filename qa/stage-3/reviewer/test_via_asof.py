@@ -264,7 +264,8 @@ class RandomHistory:
         if any(cmp(eco, ver, t) == 0 for t, _ in self.w.rel.get((eco, pkg), [])):
             return
         rq = []
-        for q in self.rnd.sample([p for p in pkgs if p != pkg], self.rnd.randint(0, 3)):
+        others = [p for p in pkgs if p != pkg]
+        for q in self.rnd.sample(others, self.rnd.randint(0, min(3, len(others)))):
             rq.append({"package": q, "range": pick_range(self.rnd, eco)})
         r = release(pkg, ver, day, eco=eco, requires=rq)
         assert r.status == 201, r
