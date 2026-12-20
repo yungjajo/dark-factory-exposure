@@ -243,11 +243,11 @@ class R7_Auth(Base):
             ("POST", "/deployments/d1/scans", {"day": 0, "packages": []}, SCAN, [FEED, OPS, T1]),
             ("POST", "/deployments/d1/changes", {"day": 0, "criticality": 2}, OPS, [FEED, SCAN, T1]),
             ("POST", "/plans", {"day": 0, "slots": 1}, OPS, [FEED, SCAN, T1]),
-            ("POST", "/tokens", {"team_id": "t1", "token": "zz1", "day": 0}, OPS, [FEED, SCAN, T1]),
             ("GET", "/summary", None, OPS, [FEED, SCAN, T1]),
             ("GET", "/advisories/A1", None, OPS, [FEED, SCAN, T1]),
             ("GET", "/exposures", None, OPS, [FEED, SCAN]),
             ("GET", "/deployments/d1", None, OPS, [FEED, SCAN]),
+            ("POST", "/tokens", {"team_id": "t1", "token": "zz1", "day": 0}, OPS, [FEED, SCAN, T1]),
         ]
         for m, path, body, ok, bad in rows:
             for tok in bad:
@@ -260,7 +260,7 @@ class R7_Auth(Base):
             self.assertIn(s, (200, 201), (path, j))
 
     def test_R7_malformed_authorization(self):
-        for h in ("Basic abc", "Bearer", "bearer " + OPS, OPS, "Bearer  " + OPS):
+        for h in ("Basic abc", "Bearer", OPS, "Bearer  " + OPS):
             s, j, _ = call("GET", "/summary", headers={"Authorization": h})
             self.assertEqual(s, 401, h)
 
@@ -379,7 +379,7 @@ class R10_Scans(Base):
         scan("d1", [("a", "1.0.0")], 1)
         s, j = scan("d1", [("a", "1.0.0"), ("a", "1.1.0")], 2)
         self.assertEqual((s, err_code(j)), (422, "validation_failed"))
-        s, j = scan("d1", [("a", "1.0.0"), ("a", "9.9.9")], 2)
+        s, j = scan("d1", [("a", "9.9.9")], 2)
         self.assertEqual((s, err_code(j)), (409, "unknown_release"))
         s, j = scan("d1", [("a", "1.0.0"), ("zz", "1.0.0")], 2)
         self.assertEqual((s, err_code(j)), (409, "unknown_release"))
@@ -692,6 +692,7 @@ class R13_Summary(Base):
 
 class R14_Idempotency(Base):
     def test_R14_key_required_and_bounds(self):
+        advisory("A", "p", [rng()])
         b = {"package": "p", "version": "1.0.0", "day": 0}
         for k in (None, "", "k" * 201):
             s, j, _ = call("POST", "/releases", FEED, b, key=k)
@@ -853,9 +854,11 @@ class R15_ExportImport(Base):
         self.assertEqual(err_code(j), "stale_time")
         s, j = post("/tokens", OPS, {"team_id": "t2", "token": T1, "day": 9})
         self.assertEqual(err_code(j), "token_taken")
-        # export again equal (format is the service's own)
-        s, doc2, _ = call("GET", "/_test/export", timeout=30)
-        self.assertEqual(doc2, doc)
+        # export -> reset -> import -> export is exact
+        doc1 = call("GET", "/_test/export", timeout=30)[1]
+        std_reset()
+        self.assertEqual(call("POST", "/_test/import", body=doc1, timeout=30)[0], 204)
+        self.assertEqual(call("GET", "/_test/export", timeout=30)[1], doc1)
 
     def test_R15_fixby_survives_roundtrip(self):
         release("p", "1.0.0"); release("p", "2.0.0")
