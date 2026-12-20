@@ -190,7 +190,7 @@ class TestStage2RoundTrip(unittest.TestCase):
         self.assertEqual(yank("libz", "2.0", 5, eco="heron").code, "already_yanked")
         pl = plan(7, 5)
         self.assertEqual([u for u in pl.body["plan"]["upgrades"] if u["deployment_id"] == "d1"], [])
-        self.assertEqual(plan(4, 1).code, "already_planned")
+        self.assertEqual(plan(7, 1).code, "already_planned")
 
 
 if __name__ == "__main__":

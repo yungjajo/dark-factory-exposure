@@ -54,7 +54,7 @@ def slot_keys(upgrades):
         if e == "plain":
             keys.add(("plain", i))
         else:
-            keys.add((e, u["package"], parse(e, u["version"])))
+            keys.add((e, u["package"], repr(parse(e, u["version"]))))
     return keys
 
 
@@ -107,7 +107,7 @@ def policy(m, day, slots, ex_api):
             continue
         opts = []
         for t in m.closers(e, p, v, m.advs[aid]):
-            if e != "plain" and (e, p, parse(e, t)) in slotset:
+            if e != "plain" and (e, p, repr(parse(e, t))) in slotset:
                 opts.append(t)
             elif len(slotset) < slots:
                 opts.append(t)
@@ -115,7 +115,7 @@ def policy(m, day, slots, ex_api):
             continue
         t = min(opts, key=vcmp_key(e))
         plan_[(d, e, p)] = t
-        slotset.add(("plain", d, p) if e == "plain" else (e, p, parse(e, t)))
+        slotset.add(("plain", d, p) if e == "plain" else (e, p, repr(parse(e, t))))
     return sorted((d, e, p, t) for (d, e, p), t in plan_.items())
 
 
@@ -191,7 +191,7 @@ class TestSlots(unittest.TestCase):
         ups = r.body["plan"]["upgrades"]
         check_plan(self, m, 2, 1, ups, ex)
         self.assertEqual(len(slot_keys(ups)), 1)
-        self.assertGreater(len(ups), 1, "one slot holds the same upgrade on several deployments")
+        self.assertEqual(got_plan(r), policy(m, 2, 1, ex))
 
     def test_R8_slots_zero(self):
         m = self.spec_world()
@@ -220,11 +220,17 @@ class TestSlots(unittest.TestCase):
             adv(m, "A" + e, e, "libz", [{"introduced": None, "fixed": "2.0.0"}], 50)
         run(m, "d1", 1, [("wren", "libz", "1.0.0"), ("crane", "libz", "1.0.0")])
         run(m, "d2", 1, [("wren", "libz", "1.0.0")])
+        ex = all_exposures()
         r = plan(2, 1)
         ups = r.body["plan"]["upgrades"]
-        check_plan(self, m, 2, 1, ups, all_exposures())
-        self.assertEqual({(u["ecosystem"]) for u in ups}, {"wren"})
-        self.assertEqual(len(ups), 2)
+        check_plan(self, m, 2, 1, ups, ex)
+        self.assertEqual(len({u["ecosystem"] for u in ups}), 1)  # same text in two ecosystems is two slots
+        self.assertEqual(got_plan(r), policy(m, 2, 1, ex))
+        r = plan(3, 2)
+        ups = r.body["plan"]["upgrades"]
+        check_plan(self, m, 3, 2, ups, ex)
+        self.assertEqual({u["ecosystem"] for u in ups}, {"wren", "crane"})
+        self.assertEqual(len(ups), 3)  # wren shared by d1,d2 + crane on d1
 
     def test_R8_same_version_class_shares_slot_when_texts_differ(self):
         # heron "2.0" == "2.0.0": a release exists once per class so both deployments get the same release text

@@ -106,6 +106,19 @@ class TestBrowser(unittest.TestCase):
         return ctx, pg
 
     @staticmethod
+    def wait_js(pg, fn, arg=None, timeout=8.0):
+        """poll with page.evaluate (works under a strict CSP; wait_for_function needs unsafe-eval)."""
+        import time
+        end = time.time() + timeout
+        last = None
+        while time.time() < end:
+            last = pg.evaluate(fn, arg)
+            if last:
+                return last
+            time.sleep(0.1)
+        raise AssertionError(f"condition not met in {timeout}s: {fn[:120]}")
+
+    @staticmethod
     def tid(pg, t):
         return pg.locator(f'[data-testid="{t}"]')
 
@@ -178,13 +191,14 @@ class TestBrowser(unittest.TestCase):
         self.assertTrue(any(x["exploited"] and x["overdue"] for x in e))
         self.assertTrue(any((not x["exploited"]) and x["overdue"] for x in e))
         # make an "open" one: a late scan opens an exposure whose fix_by is after day 11
-        self.assertEqual(scan("dep001", 11, [("plain", "libz", "1.0.0"), ("wren", "libz", "2.0.0")]).status, 200)
+        self.day_now = summary().body["day"]
+        self.assertEqual(scan("dep001", self.day_now, [("plain", "libz", "1.0.0"), ("wren", "libz", "2.0.0")]).status, 200)
         ctx, pg = self.page()
         try:
             self.open_with(pg, OPS)
             self.wait_fleet(pg)
             self.tid(pg, "exposures-ecosystem").select_option("wren")
-            pg.wait_for_function("document.querySelectorAll('[data-testid^=\"exposure-\"][data-testid$=\"-state\"]').length > 0")
+            self.wait_js(pg, "() => document.querySelectorAll('[data-testid^=\"exposure-\"][data-testid$=\"-state\"]').length > 0")
             exp = self.expected_rows("wren")
             states = {self.row_state(x) for x in exp}
             self.assertIn("open", states)
@@ -194,7 +208,7 @@ class TestBrowser(unittest.TestCase):
         finally:
             ctx.close()
             # restore deterministic world for the other tests
-            scan("dep001", 11, [("plain", "libz", "1.0.0")])
+            scan("dep001", summary().body["day"], [("plain", "libz", "1.0.0")])
 
     def test_ecosystem_filter_each_value(self):
         ctx, pg = self.page()
@@ -205,10 +219,9 @@ class TestBrowser(unittest.TestCase):
                 self.tid(pg, "exposures-ecosystem").select_option(eco)
                 exp = self.expected_rows(eco)
                 want = [f"exposure-{e['deployment_id']}/{e['advisory_id']}" for e in exp]
-                pg.wait_for_function(
-                    "([want]) => { const k=[...document.querySelectorAll('[data-testid=\"exposures\"] > *')]"
-                    ".map(x=>x.getAttribute('data-testid')); return JSON.stringify(k)===JSON.stringify(want); }",
-                    arg=[want], timeout=8000)
+                self.wait_js(pg,
+                    "(want) => { const k=[...document.querySelectorAll('[data-testid=\"exposures\"] > *')]"
+                    ".map(x=>x.getAttribute('data-testid')); return JSON.stringify(k)===JSON.stringify(want); }", want)
                 if eco:
                     for e in exp:
                         base = f"exposure-{e['deployment_id']}/{e['advisory_id']}"
@@ -237,9 +250,8 @@ class TestBrowser(unittest.TestCase):
             # and a later bad token takes the fleet away again
             self.open_with(pg, "nope-again")
             self.tid(pg, "dashboard-error").first.wait_for(state="visible", timeout=8000)
-            pg.wait_for_function("document.querySelectorAll('[data-testid^=\"exposure-dep\"]').length === 0 || "
-                                 "[...document.querySelectorAll('[data-testid^=\"exposure-dep\"]')].every(e => e.offsetParent === null)",
-                                 timeout=8000)
+            self.wait_js(pg, "() => document.querySelectorAll('[data-testid^=\"exposure-dep\"]').length === 0 || "
+                         "[...document.querySelectorAll('[data-testid^=\"exposure-dep\"]')].every(e => e.offsetParent === null)")
             self.assertEqual(pg.locator('[data-testid^="summary-"]:visible').count(), 0)
             self.assertEqual(pg.locator('[data-testid^="exposure-"]:visible').count(), 0)
         finally:
@@ -252,17 +264,18 @@ class TestBrowser(unittest.TestCase):
             self.wait_fleet(pg)
             self.tid(pg, "exposures-ecosystem").select_option("heron")
             before = self.expected_rows("heron")
-            pg.wait_for_function("document.querySelectorAll('[data-testid=\"exposures\"] > *').length === %d" % len(before))
+            self.wait_js(pg, "() => document.querySelectorAll('[data-testid=\"exposures\"] > *').length === %d" % len(before))
             # new data behind the page's back
-            r = scan("dep005", 12, [("plain", "libz", "1.0.0"), ("heron", "libz", "1.0")])
+            day = summary().body["day"] + 1
+            r = scan("dep005", day, [("plain", "libz", "1.0.0"), ("heron", "libz", "1.0")])
             self.assertEqual(r.status, 200)
             after = self.expected_rows("heron")
             self.assertEqual(len(after), len(before) + 2)
             self.tid(pg, "dashboard-refresh").click()
-            pg.wait_for_function("document.querySelectorAll('[data-testid=\"exposures\"] > *').length === %d" % len(after), timeout=8000)
+            self.wait_js(pg, "() => document.querySelectorAll('[data-testid=\"exposures\"] > *').length === %d" % len(after))
             self.assertEqual(self.tid(pg, "exposures-ecosystem").input_value(), "heron")
             self.assertEqual(self.tid(pg, "dashboard-token").input_value(), OPS)
-            self.assertEqual(int(self.tid(pg, "summary-day").inner_text().strip()), 12)
+            self.assertEqual(int(self.tid(pg, "summary-day").inner_text().strip()), day)
             want = [f"exposure-{e['deployment_id']}/{e['advisory_id']}" for e in after]
             got = [k.get_attribute("data-testid") for k in pg.locator('[data-testid="exposures"] > *').element_handles()]
             self.assertEqual(got, want)
@@ -330,6 +343,33 @@ class TestBrowser(unittest.TestCase):
             self.assertIn(focused, ("dashboard-open", "dashboard-refresh", "exposures-ecosystem"), focused)
         finally:
             ctx.close()
+
+
+@unittest.skipIf(sync_playwright is None, "playwright not installed (run in the WSL venv)")
+class TestBrowserLargeDays(unittest.TestCase):
+    """Days are exact integers of any size (stage-1 §1): the page must not round them (JS Number loses > 2**53)."""
+
+    def test_large_day_and_fix_by_are_rendered_exactly(self):
+        big = 2 ** 53 + 1
+        reset()
+        self.assertEqual(release("libz", "1.0.0", big).status, 201)
+        self.assertEqual(advisory("A1", "libz", [{"introduced": None, "fixed": None}], 95, big).status, 201)
+        self.assertEqual(scan("d1", big + 2, [("plain", "libz", "1.0.0")]).status, 200)
+        ex = all_exposures()
+        self.assertEqual(ex[0]["fix_by"], big + 2 + 7)
+        with sync_playwright() as pw:
+            b = pw.chromium.launch()
+            try:
+                pg = b.new_page()
+                pg.goto(BASE + "/dashboard")
+                pg.locator('[data-testid="dashboard-token"]').fill(OPS)
+                pg.locator('[data-testid="dashboard-open"]').click()
+                pg.locator('[data-testid="summary-day"]').wait_for(state="visible", timeout=8000)
+                self.assertEqual(pg.locator('[data-testid="summary-day"]').inner_text().strip(), str(big + 2))
+                self.assertEqual(pg.locator('[data-testid="exposure-d1/A1-due"]').inner_text().strip(), str(big + 9))
+                self.assertEqual(pg.locator('[data-testid="summary-risk"]').inner_text().strip(), str(summary().body["risk"]))
+            finally:
+                b.close()
 
 
 if __name__ == "__main__":

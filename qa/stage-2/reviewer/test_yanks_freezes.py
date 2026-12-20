@@ -27,7 +27,7 @@ class TestYanks(unittest.TestCase):
             r = post("/yanks", body, FEED)
             self.assertEqual((r.status, r.code), (409, "unknown_release"), r)
         # same package name, different ecosystem
-        r = yank("libz", "2.0", 1)
+        r = yank("libz", "2.0.0", 1)  # heron libz 2.0 exists, plain libz 2.0.0 does not
         self.assertEqual((r.status, r.code), (409, "unknown_release"))
         r = yank("libz", "1.0.0", 1, eco="wren")
         self.assertEqual((r.status, r.code), (409, "unknown_release"))

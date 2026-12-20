@@ -107,12 +107,14 @@ class TestSyntax(unittest.TestCase):
 
     def test_cross_ecosystem_text_is_not_valid(self):
         # a version of another ecosystem is not a version here
+        n = 0
         for eco in ECOS:
             for other in ECOS:
                 if other == eco:
                     continue
                 for v in VALID[other]:
-                    r = release("cross", v, 0, eco=eco)
+                    n += 1
+                    r = release(f"cross{n}", v, 0, eco=eco)
                     ok = parse(eco, v) is not None
                     self.assertEqual(r.status, 201 if ok else 422, (eco, v, r))
                     if ok and r.status == 201:

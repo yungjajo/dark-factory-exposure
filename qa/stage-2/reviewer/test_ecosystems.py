@@ -66,8 +66,8 @@ class TestIdentity(unittest.TestCase):
         r = scan("d1", 1, [(e, "libz", "1.0.0") for e in ECOS])
         self.assertEqual(r.status, 200, r)
         # same package twice in one ecosystem (even different text/version) is a duplicate
-        self.assertEqual(release("libz", "1.0", 0, eco="heron").code, "already_released")
-        self.assertEqual(release("libz", "2.0.0", 0, eco="wren").status, 201)
+        self.assertEqual(release("libz", "1.0", 1, eco="heron").code, "already_released")
+        self.assertEqual(release("libz", "2.0.0", 1, eco="wren").status, 201)
         r = scan("d1", 2, [("wren", "libz", "1.0.0"), ("wren", "libz", "2.0.0")])
         self.assertEqual((r.status, r.code), (422, "validation_failed"))
         r = scan("d1", 2, [("libz", "1.0.0"), ("plain", "libz", "1.0.0")])
