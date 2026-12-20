@@ -108,11 +108,15 @@ Stage-1/2 assumptions A1-A11 below still hold. Stage 3 adds:
 * **A17 — planner limits (safety valve).** The set search is complete and its only way to give
   up is time. It deepens over the number of upgrades `k`; at every node each violated requirement
   must be repaired by changing one of its two packages (the one not yet changed, to a version that
-  no requirement refuses; versions that no requirement can tell apart are tried once, the oldest);
-  a requirement with one way out is followed without branching, and the number of violations
-  whose repairs share no package bounds what is still to come, so levels below the true size
-  fail at once instead of enumerating the product of the clients' versions (libz plus 30
-  clients with 4 versions each plans in a few tens of milliseconds). If one `POST /plans` takes about 0.6 s
+  no requirement refuses; versions whose releases ask the same of the versions the other
+  packages can still have, and that nothing else tells apart, are tried once, the oldest);
+  a requirement with one way out is followed without branching, and the number of packages
+  that must change (violations whose repairs share no package, plus what those changes force:
+  dependants that no remaining version of a forced package satisfies, and packages that every
+  remaining version of a forced package refuses) bounds what is still to come, so levels below
+  the true size fail at once instead of enumerating the product of the clients' versions
+  (libz plus 30 clients with 4 versions each, or libz <- clients <- apps <- tools chains of
+  12 packages per layer, plan in a few tens of milliseconds). If one `POST /plans` takes about 0.6 s
   (`TIME_BUDGET` in `app/planner.py`; environment `PLAN_BUDGET` for experiments) the search stops
   and the plan built so far is returned: it satisfies rules 1-3 and 5 but may have fewer slots than
   rule 4 allows. This did not happen at the stage's maximum data volume with up to six

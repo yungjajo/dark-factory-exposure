@@ -360,6 +360,45 @@ class TestPlansRules(Case):
                              (n, variants))
             self.assertLess(took, 1.0, (n, variants, took))
 
+    def chain_instance(self, n, variants, depth):
+        """libz <- clients <- apps (<- tools): closing libz moves every client, then every
+        package above it.  Release variants differ only in upper bounds that no version of
+        what they require can reach."""
+        self.rel("libz", "1.0.0")
+        self.rel("libz", "1.1.0")
+        self.adv("A1", "libz", [rng(None, "1.1.0")])
+        uppers = ["9.0.0", "8.0.0", "7.0.0"]
+        have = [("libz", "1.0.0")]
+        expect = [("d1", "libz", "1.1.0")]
+        for i in range(n):
+            below = "libz"
+            for layer in range(depth):
+                name = "%s%02d" % (("client", "app", "tool")[layer], i)
+                if layer == 0:
+                    self.rel(name, "1.0.0", [req(below, None, "1.1.0")])
+                    for j in range(variants):
+                        self.rel(name, "2.%d.0" % j, [req(below, "1.1.0", uppers[j % 3])])
+                else:
+                    self.rel(name, "1.0.0", [req(below, None, "2.0.0")])
+                    for j in range(variants):
+                        self.rel(name, "2.%d.0" % j, [req(below, "2.0.0", uppers[j % 3])])
+                have.append((name, "1.0.0"))
+                expect.append(("d1", name, "2.0.0"))
+                below = name
+        self.scan("d1", have, 1)
+        return sorted(expect)
+
+    def test_layered_sets_of_equivalent_variants_are_found_fast(self):
+        for n, variants, depth in ((5, 3, 2), (12, 3, 2), (12, 2, 2), (5, 3, 3), (8, 2, 3)):
+            self.s.reset(deployments=[
+                {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 1, 2, 3, 4, 5, 6]}])
+            expect = self.chain_instance(n, variants, depth)
+            t0 = time.time()
+            got = self.plan(7, 1000)
+            took = time.time() - t0
+            self.assertEqual(got, expect, (n, variants, depth))
+            self.assertLess(took, 1.0, (n, variants, depth, took))
+
     def test_set_search_with_a_dead_end_client_still_finishes(self):
         # one client has no release that accepts the fixed libz: no set exists, the plan is empty
         self.s.reset(deployments=[

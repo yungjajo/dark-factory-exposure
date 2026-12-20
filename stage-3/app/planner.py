@@ -84,7 +84,7 @@ def _in_range(v, lo, hi):
 
 class DepCtx(object):
     """What a deployment runs (R) and which running package requires which (`rev`)."""
-    __slots__ = ("R", "rev", "simple", "set_ver", "cands", "bounds")
+    __slots__ = ("R", "rev", "simple", "set_ver", "cands", "bounds", "dom", "sig")
 
     def __init__(self, st, dep):
         self.R = {p: k for p, (k, _t) in dep.packages.items()}
@@ -98,6 +98,8 @@ class DepCtx(object):
         self.set_ver = None
         self.cands = None
         self.bounds = None
+        self.dom = None
+        self.sig = {}
 
 
 class Plan(object):
@@ -224,6 +226,8 @@ class Plan(object):
                         lst.append(hi)
         dc.cands = cands
         dc.bounds = reqs_on          # package -> bounds (None among them), sorted on first use
+        # the versions each running package can have in the end: what it runs or a newer one
+        dc.dom = {p: [dc.R[p]] + cs for p, cs in cands.items()}
         dc.set_ver = True
 
     def find_set(self, c):
@@ -252,6 +256,29 @@ class Plan(object):
         shared = self.shared
         req_in_R = [p for p in R if p in st.req_pkgs]
 
+        dom = dc.dom
+        rev = dc.rev
+
+        def signature(p, v, reqs):
+            """What a release asks of the packages that can still be chosen: for every
+            requirement, which of the package's possible versions meet it."""
+            k = (p, v)
+            sg = dc.sig.get(k)
+            if sg is None:
+                out = []
+                for (q, lo, hi) in reqs:
+                    d = dom.get(q)
+                    if d is None:
+                        out.append((q, -1))
+                        continue
+                    m = 0
+                    for i, x in enumerate(d):
+                        if _in_range(x, lo, hi):
+                            m |= 1 << i
+                    out.append((q, m))
+                sg = dc.sig[k] = tuple(sorted(out))
+            return sg
+
         # versions of a package that nothing can tell apart are one choice (the oldest)
         reps_cache = {}
 
@@ -277,7 +304,7 @@ class Plan(object):
                 is_safe = None
                 if p == pkg:
                     is_safe = not adv.contains(v)
-                key = (bisect.bisect_right(b, v), reqs,
+                key = (bisect.bisect_right(b, v), signature(p, v, reqs) if reqs else (),
                        v if (p[0] != "plain" and (p, v) in shared) else None, is_safe)
                 if key in seen:
                     continue
@@ -347,6 +374,7 @@ class Plan(object):
                 choice = None
                 used = set()
                 more = 0
+                forced = set()
                 for (p, q, lo, hi) in sorted(viol, key=lambda t: t[:2]):
                     opts = []
                     if q in R and q not in E and q not in assign:
@@ -359,12 +387,46 @@ class Plan(object):
                     if not opts:
                         return
                     who = {o[0] for o in opts}
+                    if len(who) == 1:
+                        forced |= who
                     if used.isdisjoint(who):
                         used |= who
                         more += 1
                     if choice is None or len(opts) < len(choice):
                         choice = opts
-                if len(assign) + more > k:
+                # What a move forces: a package that has to change leaves its unchanged
+                # dependants whose requirement none of its remaining versions meets with
+                # a violation to come, and a package whose every remaining version refuses
+                # what another package runs now drags that one along.
+                stack = list(forced)
+                while stack:
+                    cpk = stack.pop()
+                    rc = reps(cpk)
+                    if not rc:
+                        return
+                    for (dp, lo, hi) in rev.get(cpk, ()):
+                        if dp in forced or dp in assign or dp in E:
+                            continue
+                        if not any(_in_range(v, lo, hi) for (v, _r, _c) in rc):
+                            forced.add(dp)
+                            stack.append(dp)
+                    common = None
+                    for (_v, reqs, _c) in rc:
+                        bad = set()
+                        for (q, lo, hi) in reqs:
+                            qv = X.get(q)
+                            if qv is None:
+                                qv = R.get(q)
+                            if qv is None or not _in_range(qv, lo, hi):
+                                bad.add(q)
+                        common = bad if common is None else common & bad
+                        if not common:
+                            break
+                    for q in common or ():
+                        if q not in forced and q not in assign and q not in E and q in R:
+                            forced.add(q)
+                            stack.append(q)
+                if len(assign) + max(more, len(forced)) > k:
                     hit[0] = True
                     return
                 choice.sort(key=lambda o: (o[2], o[0], o[1]))
