@@ -68,9 +68,8 @@ class Syntax(unittest.TestCase):
         std_reset()
 
     def _release_all(self, eco, vs, bad):
-        n = 0
-        for v in vs:
-            s, j = release("p" + str(n % 3), v, 0, eco=eco) if False else release("pkg", v, 0, eco=eco)
+        for n, v in enumerate(vs):
+            s, j = release("pkg%d" % n, v, 0, eco=eco)
             if bad:
                 self.assertEqual((s, err_code(j)), (422, "validation_failed"), (eco, v))
             else:
@@ -81,8 +80,7 @@ class Syntax(unittest.TestCase):
     def test_V1_valid_versions_accepted_all_ecosystems(self):
         for e in ECOS:
             std_reset()
-            vs = classes(e, VALID[e])
-            self.assertEqual(len(vs), len(VALID[e]), e)  # no equal pairs in my valid list
+            vs = VALID[e]
             self._release_all(e, vs, False)
 
     def test_V2_invalid_versions_422_all_ecosystems(self):

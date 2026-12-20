@@ -3,11 +3,11 @@ import re
 from functools import cmp_to_key
 
 NUM = r"(?:0|[1-9][0-9]{0,8})"
-_num = re.compile("^" + NUM + "$")
+_num = re.compile(NUM)
 
 
 def _isnum(s):
-    return bool(_num.match(s))
+    return bool(_num.fullmatch(s))
 
 
 def _cmp(a, b):
@@ -31,7 +31,7 @@ def cmp_plain(a, b):
 
 
 # ---------------- wren
-_ident = re.compile(r"^[0-9A-Za-z-]+$")
+_ident = re.compile(r"[0-9A-Za-z-]+")
 
 
 def parse_wren(s):
@@ -39,14 +39,14 @@ def parse_wren(s):
     if "+" in s:
         s, build = s.split("+", 1)
         ids = build.split(".")
-        if not all(_ident.match(i) for i in ids):
+        if not all(_ident.fullmatch(i) for i in ids):
             raise Bad(s)
     pre = None
     if "-" in s:
         s, pre = s.split("-", 1)
         ids = pre.split(".")
         for i in ids:
-            if not _ident.match(i):
+            if not _ident.fullmatch(i):
                 raise Bad(i)
             if i.isdigit() and not _isnum(i):
                 raise Bad(i)
@@ -80,12 +80,12 @@ def cmp_wren(a, b):
 
 
 # ---------------- heron
-_her = re.compile(r"^(?:(" + NUM + r")!)?(" + NUM + r"(?:\." + NUM + r"){0,4})(?:(a|b|rc)(" + NUM + r")|\.(post|dev)(" + NUM + r"))?$")
+_her = re.compile(r"(?:(" + NUM + r")!)?(" + NUM + r"(?:\." + NUM + r"){0,4})(?:(a|b|rc)(" + NUM + r")|\.(post|dev)(" + NUM + r"))?")
 _SUF = {"dev": 0, "a": 1, "b": 2, "rc": 3, None: 4, "post": 5}
 
 
 def parse_heron(s):
-    m = _her.match(s)
+    m = _her.fullmatch(s)
     if not m:
         raise Bad(s)
     epoch = int(m.group(1) or 0)
@@ -111,7 +111,7 @@ def cmp_heron(a, b):
 
 
 # ---------------- crane
-_cr = re.compile(r"^[0-9A-Za-z.+~]+$")
+_cr = re.compile(r"[0-9A-Za-z.+~]+")
 
 
 def _digit_runs_ok(s):
@@ -128,9 +128,9 @@ def parse_crane(s):
     rev = "0"
     if "-" in s:
         s, rev = s.split("-", 1)
-    if not s or not s[0].isdigit() or not _cr.match(s) or not _digit_runs_ok(s):
+    if not s or not s[0].isdigit() or not _cr.fullmatch(s) or not _digit_runs_ok(s):
         raise Bad(s)
-    if not rev or not _cr.match(rev) or not _digit_runs_ok(rev):
+    if not rev or not _cr.fullmatch(rev) or not _digit_runs_ok(rev):
         raise Bad(rev)
     return epoch, s, rev
 

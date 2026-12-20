@@ -189,7 +189,7 @@ class Yanks(unittest.TestCase):
         self.assertEqual((s, j["plan"]["upgrades"]), (201, []))
 
     def test_Y6_yank_affects_only_its_ecosystem(self):
-        release("libz", "2.0", 0, eco="crane"); release("libz", "1.0", 0, eco="crane")
+        release("libz", "2.0", 1, eco="crane"); release("libz", "1.0", 1, eco="crane")
         s, j = post("/yanks", FEED, {"ecosystem": "crane", "package": "libz", "version": "1.02", "day": 1})
         self.assertEqual(err_code(j), "unknown_release")
         s, j = post("/yanks", FEED, {"ecosystem": "crane", "package": "libz", "version": "2.0", "day": 1})

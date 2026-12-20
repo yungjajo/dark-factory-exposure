@@ -48,7 +48,7 @@ def call(method, path, token=None, body=None, key=None, headers=None, raw=None, 
         st = e.code
     el = time.time() - t0
     try:
-        js = _strip(json.loads(txt)) if txt else None
+        js = (json.loads(txt) if path.startswith("/_test/export") else _strip(json.loads(txt))) if txt else None
     except ValueError:
         js = {"_unparsable": txt}
     return st, js, el
