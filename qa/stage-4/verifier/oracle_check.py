@@ -210,7 +210,7 @@ class Run:
         hi = m.highest
         cd = hi + (r.choice([0, 0, 1, 1, 2, 3]))
         kind = r.choices(["scan", "late", "pub", "amend", "wd", "flag", "change", "acc", "plan", "release", "stale", "toolate"],
-                         [28, 14, 7, 9, 3, 7, 4, 9, 4, 3, 2, 2])[0]
+                         [28, 14, 7, 9, 3, 7, 4, 16, 4, 3, 2, 2])[0]
         if kind == "release":
             p, v = r.choice(PKGS), r.choice(VERS)
             if (p, v) in m.releases: return
@@ -286,6 +286,8 @@ class Run:
         elif kind == "acc":
             dep = r.choice(sorted(DEPS)); aid = r.choice(sorted(m.adv)) if m.adv else "NOPE"
             rows, _s = m.compute(None, None)
+            if rows and r.random() < 0.8:
+                pick = r.choice(rows); dep, aid = pick["deployment_id"], pick["advisory_id"]
             exposed = any(x["deployment_id"] == dep and x["advisory_id"] == aid for x in rows)
             until = cd + r.choice([0, 1, 3, 10, 40])
             exp = 201 if exposed else 409
