@@ -1,0 +1,15 @@
+{
+  "workspace": "C:\\DarkFactoryRun",
+  "sessions": 16,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 3522,
+      "cache_write": 7033982,
+      "cache_read": 274873243,
+      "output": 1917485,
+      "first": "2026-12-19T23:44:44.521Z",
+      "last": "2026-12-21T18:04:17.768Z",
+      "sessions": 16
+    }
+  }
+}
