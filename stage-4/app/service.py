@@ -13,7 +13,7 @@ import threading
 from urllib.parse import parse_qsl, unquote
 
 from . import dashboard, planner
-from .state import State, fingerprint
+from .state import LATE_DAYS, State, fingerprint
 from .store import Store
 from .validate import (
     ID_RE, Invalid, check_fields, fail, idem_key_valid, parse_json, parse_ranges,
@@ -56,6 +56,9 @@ ROUTES = [
     _route("POST", r"/advisories", "advisories", ("feed",), True),
     _route("GET", r"/advisories/([^/]*)", "get_advisory", ("ops",)),
     _route("POST", r"/advisories/([^/]*)/exploited", "exploited", ("feed",), True),
+    _route("POST", r"/advisories/([^/]*)/amendments", "amendments", ("feed",), True),
+    _route("POST", r"/advisories/([^/]*)/withdrawal", "withdrawal", ("feed",), True),
+    _route("POST", r"/acceptances", "acceptances", ("team", "ops"), True),
     _route("POST", r"/deployments/([^/]*)/scans", "scans", ("scanner",), True),
     _route("GET", r"/deployments/([^/]*)", "get_deployment", ("team", "ops")),
     _route("POST", r"/deployments/([^/]*)/changes", "changes", ("ops",), True),
@@ -198,8 +201,11 @@ class Service(object):
         return 204, None
 
     # ---------------------------------------------------------- mutation core
-    def _mutate(self, st, scope, method, path, body, body_error, headers, validate, run):
-        """validate(body) -> parsed or raises Invalid; run(parsed) -> (entry, status, response)."""
+    def _mutate(self, st, scope, method, path, body, body_error, headers, validate, run, lag=0):
+        """validate(body) -> parsed or raises Invalid; run(parsed) -> (entry, status, response).
+        `lag`: how many days below the highest accepted day the request's day may be (scans:
+        stage 4, "Late scans"); after an import of an older document a scan below the
+        document's highest day is stale as well."""
         if body_error is not None:
             raise body_error
         parsed = validate(body)
@@ -215,7 +221,7 @@ class Service(object):
                           "idempotency key was used with a different request")
         day = body["day"]
         try:
-            if day < st.highest:
+            if day < (st.highest if not lag else max(st.highest - lag, st.scan_floor)):
                 raise Refusal(409, "stale_time", "day is lower than the highest accepted day")
             entry, status, resp = run(parsed)
             text = json.dumps(resp)
@@ -361,7 +367,7 @@ class Service(object):
                 raise Refusal(409, "already_exists", "advisory already exists")
             view = {"advisory_id": aid, "ecosystem": eco, "package": pkg, "ranges": ranges_out,
                     "severity": sev, "likelihood": lik, "published_day": day,
-                    "exploited_day": None}
+                    "exploited_day": None, "amended_day": None, "withdrawn_day": None}
             entry = {"t": "advisory", "day": day,
                      "adv": {"advisory_id": aid, "ecosystem": eco, "package": pkg,
                              "ranges": ranges_out, "severity": sev, "likelihood": lik}}
@@ -375,24 +381,114 @@ class Service(object):
             raise Refusal(404, "not_found", "unknown advisory")
         return 200, json.dumps({"advisory": adv.view()})
 
-    def _do_exploited(self, st, caller, kind, ids, body, body_error, headers, query):
-        adv = st.advisories.get(ids[0]) if ID_RE.fullmatch(ids[0]) else None
+    def _adv_or_404(self, st, adv_id):
+        adv = st.advisories.get(adv_id) if ID_RE.fullmatch(adv_id) else None
         if adv is None:
             raise Refusal(404, "not_found", "unknown advisory")
+        return adv
+
+    def _do_exploited(self, st, caller, kind, ids, body, body_error, headers, query):
+        adv = self._adv_or_404(st, ids[0])
+
+        def validate(b):
+            check_fields(b, ("day",), ("since",))
+            day = req_day(b["day"])
+            since = None
+            if "since" in b:
+                since = req_int(b["since"], "since", 0, day)
+            return day, since
+
+        def run(p):
+            day, since = p
+            if adv.withdrawn is not None:
+                raise Refusal(409, "withdrawn", "advisory is withdrawn")
+            if adv.exploited_day is not None:
+                raise Refusal(409, "already_exploited", "advisory already flagged exploited")
+            if since is not None and since < adv.published_day:
+                raise Refusal(409, "before_publication", "since is before the advisory's publication")
+            view = adv.view()
+            view["exploited_day"] = day if since is None else since
+            entry = {"t": "exploited", "id": adv.id, "day": day}
+            if since is not None:
+                entry["since"] = since
+            return entry, 200, {"advisory": view}
+
+        return self._mutate(st, caller, "POST", "/advisories/%s/exploited" % adv.id, body,
+                            body_error, headers, validate, run)
+
+    def _do_amendments(self, st, caller, kind, ids, body, body_error, headers, query):
+        adv = self._adv_or_404(st, ids[0])
+
+        def validate(b):
+            check_fields(b, ("day",), ("ranges", "severity"))
+            day = req_day(b["day"])
+            if "ranges" not in b and "severity" not in b:
+                fail("an amendment needs ranges or severity")
+            ranges_out = sev = None
+            if "ranges" in b:
+                ranges_out, _ = parse_ranges(adv.package[0], b["ranges"])
+            if "severity" in b:
+                sev = req_int(b["severity"], "severity", 0, 100)
+            return day, ranges_out, sev
+
+        def run(p):
+            day, ranges_out, sev = p
+            if adv.withdrawn is not None:
+                raise Refusal(409, "withdrawn", "advisory is withdrawn")
+            view = adv.view()
+            if ranges_out is not None:
+                view["ranges"] = ranges_out
+            if sev is not None:
+                view["severity"] = sev
+            view["amended_day"] = day
+            entry = {"t": "amend", "id": adv.id, "day": day, "ranges": ranges_out, "severity": sev}
+            return entry, 200, {"advisory": view}
+
+        return self._mutate(st, caller, "POST", "/advisories/%s/amendments" % adv.id, body,
+                            body_error, headers, validate, run)
+
+    def _do_withdrawal(self, st, caller, kind, ids, body, body_error, headers, query):
+        adv = self._adv_or_404(st, ids[0])
 
         def validate(b):
             check_fields(b, ("day",))
             return req_day(b["day"])
 
         def run(day):
-            if adv.exploited_day is not None:
-                raise Refusal(409, "already_exploited", "advisory already flagged exploited")
+            if adv.withdrawn is not None:
+                raise Refusal(409, "withdrawn", "advisory is withdrawn")
             view = adv.view()
-            view["exploited_day"] = day
-            return {"t": "exploited", "id": adv.id, "day": day}, 200, {"advisory": view}
+            view["withdrawn_day"] = day
+            return {"t": "withdraw", "id": adv.id, "day": day}, 200, {"advisory": view}
 
-        return self._mutate(st, caller, "POST", "/advisories/%s/exploited" % adv.id, body,
+        return self._mutate(st, caller, "POST", "/advisories/%s/withdrawal" % adv.id, body,
                             body_error, headers, validate, run)
+
+    # ---------------------------------------------------------- acceptances
+    def _do_acceptances(self, st, caller, kind, ids, body, body_error, headers, query):
+        def validate(b):
+            check_fields(b, ("deployment_id", "advisory_id", "until", "day"))
+            dep_id = req_id(b["deployment_id"], "deployment_id")
+            adv_id = req_id(b["advisory_id"], "advisory_id")
+            day = req_day(b["day"])
+            until = req_day(b["until"], "until")
+            if until < day:
+                fail("until must be at least day")
+            return dep_id, adv_id, until, day
+
+        def run(p):
+            dep_id, adv_id, until, day = p
+            dep = st.deployments.get(dep_id)
+            if dep is None or (kind == "team" and caller != "team:" + dep.team):
+                raise Refusal(404, "not_found", "unknown deployment")
+            if adv_id not in st.exp[dep.id]:
+                raise Refusal(409, "not_exposed", "the deployment has no open exposure to the advisory")
+            return ({"t": "accept", "dep": dep.id, "adv": adv_id, "until": until, "day": day}, 201,
+                    {"acceptance": {"deployment_id": dep.id, "advisory_id": adv_id, "from": day,
+                                    "until": until}})
+
+        return self._mutate(st, caller, "POST", "/acceptances", body, body_error, headers,
+                            validate, run)
 
     # ---------------------------------------------------------- deployments
     def _dep_or_404(self, st, dep_id, kind, caller):
@@ -422,6 +518,17 @@ class Service(object):
                     fail("repeated query parameter")
                 out[k] = v
         return out
+
+    @staticmethod
+    def _known(st, text, as_of):
+        """known: a day from `as_of` (and from the lowest the state can show) up to the highest
+        accepted day."""
+        if not re.fullmatch(r"[0-9]{1,1000}", text):
+            fail("known must be a day")
+        day = int(text)
+        if day > st.highest or day < max(as_of, st.scan_floor):
+            fail("known must be a day from %d to %d" % (max(as_of, st.scan_floor), st.highest))
+        return day
 
     @staticmethod
     def _as_of(st, text):
@@ -466,7 +573,7 @@ class Service(object):
             return entry, 200, {"deployment": view}
 
         return self._mutate(st, caller, "POST", "/deployments/%s/scans" % dep.id, body,
-                            body_error, headers, validate, run)
+                            body_error, headers, validate, run, lag=LATE_DAYS)
 
     def _do_changes(self, st, caller, kind, ids, body, body_error, headers, query):
         dep = self._dep_or_404(st, ids[0], kind, caller)
@@ -499,7 +606,7 @@ class Service(object):
     def _do_exposures(self, st, caller, kind, ids, body, body_error, headers, query):
         params = {}
         for k, v in parse_qsl(query, keep_blank_values=True):
-            if k in ("deployment_id", "limit", "after", "ecosystem", "as_of"):
+            if k in ("deployment_id", "limit", "after", "ecosystem", "as_of", "known"):
                 if k in params:
                     # a repeated parameter: its 404/422 is decided below, in order
                     params[k] = (params[k][0], True)
@@ -530,19 +637,34 @@ class Service(object):
         as_of = None
         if "as_of" in params:
             as_of = self._as_of(st, params["as_of"][0])
+        known = self._known_param(st, params, as_of)
         team = caller[5:] if kind == "team" else None
         if as_of is not None and as_of < st.highest:
-            rows, more = st.list_exposures_at(as_of, team, dep_filter, limit, after, eco)
+            rows, more = st.list_exposures_at(as_of, known, team, dep_filter, limit, after, eco)
         else:
             rows, more = st.list_exposures(team, dep_filter, limit, after, eco)
         return 200, json.dumps({"exposures": rows, "has_more": more})
 
+    def _known_param(self, st, params, as_of):
+        """`known` (stage 4) once `as_of` has been checked; None when absent or when it is the
+        highest accepted day (that view is the plain one)."""
+        if "known" not in params:
+            return None
+        text = params["known"]
+        text = text[0] if type(text) is tuple else text
+        if as_of is None:
+            fail("known needs as_of")
+        known = self._known(st, text, as_of)
+        return None if known >= st.highest else known
+
     def _do_summary(self, st, caller, kind, ids, body, body_error, headers, query):
-        params = self._params(query, ("as_of",)) if query else {}
+        params = self._params(query, ("as_of", "known")) if query else {}
+        as_of = None
         if "as_of" in params:
             as_of = self._as_of(st, params["as_of"])
-            if as_of < st.highest:
-                return 200, json.dumps(st.summary_at(as_of))
+        known = self._known_param(st, params, as_of)
+        if as_of is not None and as_of < st.highest:
+            return 200, json.dumps(st.summary_at(as_of, known))
         return 200, json.dumps(st.summary())
 
     # ---------------------------------------------------------------- plans

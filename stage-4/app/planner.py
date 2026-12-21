@@ -27,6 +27,7 @@ import heapq
 import time
 
 from .state import weight
+from .validate import severity_sla
 
 TIME_BUDGET = float(__import__("os").environ.get("PLAN_BUDGET", "0.6"))        # seconds for one plan, then the plan so far is returned
 SLICE_K = float(__import__("os").environ.get("PLAN_SLICE_K", "1.0"))            # a set search may take this many times its fair share of the time left ...
@@ -66,10 +67,11 @@ def safe_versions(st, adv):
 
 
 def _closing_candidates(st, day):
-    """Yield (dep, adv, ex, safe_list, first_index) for every open exposure on a deployment
-    whose windows include `day` (and which is not frozen on it) that some newer released,
-    non-yanked version closes."""
+    """Yield (dep, adv, opened_day, safe_list, first_index) for every open exposure on a
+    deployment whose windows include `day` (and which is not frozen on it, and which is not
+    accepted on it) that some newer released, non-yanked version closes."""
     dow = day % 7
+    accepting = bool(st.accept)
     for dep_id in st.dep_order:
         dep = st.deployments[dep_id]
         if dow not in dep.wset or dep.frozen(day):
@@ -78,6 +80,8 @@ def _closing_candidates(st, day):
         if not exps:
             continue
         for aid in st.exp_ids[dep_id]:
+            if accepting and st.accepted_on(dep_id, aid, day):
+                continue        # accepted on the plan's day: left off the list
             adv = st.advisories[aid]
             cur = dep.packages[adv.package][0]
             safe = safe_versions(st, adv)
@@ -690,9 +694,13 @@ class Plan(object):
 def make_plan(st, day, slots):
     deadline = time.monotonic() + TIME_BUDGET
     cands = []
-    for dep, adv, ex, safe, i in _closing_candidates(st, day):
-        cands.append((-weight(dep.criticality, adv, ex.fix_by, day), dep.id, adv, adv.package,
-                      safe, i))
+    for dep, adv, opened, safe, i in _closing_candidates(st, day):
+        # severity, exploited_day and the criticality are the current ones: every request that
+        # changed them has a day at most the plan's
+        exploited = adv.exploited_day is not None and adv.exploited_day <= day
+        fix_by = opened + severity_sla(adv.severity)
+        cands.append((-weight(dep.criticality, adv.severity, exploited, fix_by, day), dep.id, adv,
+                      adv.package, safe, i))
     cands.sort(key=lambda c: (c[0], c[1], c[2].id))
     plan = Plan(st, day, slots, deadline)
     STATS["plans"] += 1
