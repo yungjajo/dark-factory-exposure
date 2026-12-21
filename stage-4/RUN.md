@@ -271,3 +271,33 @@ carried out one after the other): `6 40` mean plan 0.17 s; `10 40` mean 0.20 s, 
 did not fire in any of them (before: `10 1000` took 1.4 s without a valve and was cut off at
 0.6 s). `INJECT=1 python tests/plan_stress.py 10 1000` adds the spec's libz/api/worker example
 (low severity, so it comes last) to three deployments and prints the plans that contain it.
+
+### Stage 4 (same fleet, local subprocess, Windows host, Python 3.15, one run; `tests/loadtest.py`)
+
+The stage-3 fleet above plus: 300 severity amendments, 100 range amendments (to "everything"),
+30 withdrawals, 120 flags with `since`, 3,000 acceptances requested (2,843 were exposed and
+accepted), 1,000 late scans (1 to 14 days back, about half dropping a package), then reads
+of every kind. Start to healthy 0.54 s (empty); 54,000-scan export 0.63 s, import 2.1 s.
+Latency of one request at a time (seconds; p50 / p95 / p99 / max):
+
+| class | n | p50 | p95 | p99 | max |
+|---|---|---|---|---|---|
+| acceptance | 3000 | 0.005 | 0.026 | 0.033 | 0.052 |
+| amendment (severity) | 300 | 0.004 | 0.025 | 0.028 | 0.035 |
+| amendment (ranges) | 100 | 0.006 | 0.026 | 0.036 | 0.036 |
+| withdrawal | 30 | 0.006 | 0.031 | 0.033 | 0.033 |
+| flag with `since` | 120 | 0.004 | 0.026 | 0.033 | 0.035 |
+| late scan | 1000 | 0.006 | 0.028 | 0.033 | 0.048 |
+| scan | 5949 | 0.008 | 0.029 | 0.041 | 0.071 |
+| plan (180 plans, 40 slots) | 180 | 0.178 | 0.394 | 0.553 | 0.618 |
+| `GET /exposures?as_of=` (cold) | 8 | 0.020 | 0.043 | 0.043 | 0.043 |
+| `GET /summary?as_of=` (cold) | 8 | 0.023 | 0.038 | 0.038 | 0.038 |
+| `GET /exposures?as_of=&known=` (cold, late scans dropped) | 23 | 0.012 | 0.086 | 0.104 | 0.104 |
+| `GET /summary?as_of=&known=` (cold) | 23 | 0.023 | 0.052 | 0.068 | 0.068 |
+
+With 50 client threads in one Python process reading in a tight loop (new connection per
+request) every read class sat at p50 0.3-0.8 s, p99 1.0-1.4 s, max 1.4 s: that is 50 requests
+queued behind each other (each costs 5-25 ms of service time, one lock) plus the load generator
+sharing the CPU; it is not the cost of one read.
+`tests/memtest.py` (300 deployments x 180 days x 30 random packages = 54,000 scans, every scan
+changing most versions): 463 MiB traced, process RSS 548 MiB, export 4.0 s / 236 MiB of JSON.

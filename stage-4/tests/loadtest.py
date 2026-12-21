@@ -17,19 +17,43 @@ sys.path.insert(0, __file__.rsplit("tests", 1)[0] + "tests")
 from support import Svc  # noqa: E402
 
 worst = {}
+lat = {}
+_lock = threading.Lock()
 
 
 def timed(kind, fn):
     t0 = time.time()
     r = fn()
     dt = time.time() - t0
-    if dt > worst.get(kind, (0,))[0]:
-        worst[kind] = (dt, r[0])
+    with _lock:
+        lat.setdefault(kind, []).append(dt)
+        if dt > worst.get(kind, (0,))[0]:
+            worst[kind] = (dt, r[0])
     return r
 
 
+def rss_mb(pid):
+    """Resident memory of a process (Windows: tasklist; elsewhere: /proc)."""
+    import subprocess
+    try:
+        out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, encoding="latin-1").stdout.strip().split('","')[-1]
+        return int("".join(c for c in out if c.isdigit())) / 1024.0
+    except Exception:
+        try:
+            with open("/proc/%d/status" % pid) as f:
+                for line in f:
+                    if line.startswith("VmRSS"):
+                        return int(line.split()[1]) / 1024.0
+        except Exception:
+            return -1
+    return -1
+
+
 def main():
+    t_start = time.time()
     s = Svc().start() if len(sys.argv) < 2 else None
+    print("start to healthy %.2fs" % (time.time() - t_start))
     if s is None:
         u = urlsplit(sys.argv[1])
         s = Svc()
@@ -188,8 +212,13 @@ def main():
     t = time.time()
     r2 = timed("import", lambda: s.call("POST", "/_test/import", r[1]))
     print("import status", r2[0], "%.2fs" % (time.time() - t))
-    for k, (dt, st) in sorted(worst.items()):
-        print("%-14s worst %.3fs" % (k, dt))
+    print("%-22s %6s %8s %8s %8s %8s" % ("class", "n", "p50", "p95", "p99", "max"))
+    for k, xs in sorted(lat.items()):
+        xs = sorted(xs)
+        q = lambda f: xs[min(len(xs) - 1, int(f * len(xs)))]
+        print("%-22s %6d %8.3f %8.3f %8.3f %8.3f" % (k, len(xs), q(0.5), q(0.95), q(0.99), xs[-1]))
+    if len(sys.argv) < 2:
+        print("service RSS %.0f MiB" % rss_mb(s.proc.pid))
     if len(sys.argv) < 2:
         s.stop()
 

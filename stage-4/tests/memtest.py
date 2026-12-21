@@ -48,6 +48,14 @@ def main():
         if day % 30 == 0:
             cur, peak = tracemalloc.get_traced_memory()
             print("day", day, "traced %.0f MiB" % (cur / 2 ** 20), "%.0fs" % (time.time() - t0), flush=True)
+    tracemalloc.stop()
+    try:
+        import subprocess
+        out = subprocess.run(["tasklist", "/FI", "PID eq %d" % os.getpid(), "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, encoding="latin-1").stdout.strip().split('","')[-1]
+        print("process RSS %.0f MiB" % (int("".join(c for c in out if c.isdigit())) / 1024.0))
+    except Exception:
+        pass
     t = time.time()
     doc = json.dumps(svc.state.to_doc())
     print("export %.1fs %.0f MiB of JSON" % (time.time() - t, len(doc) / 2 ** 20))
