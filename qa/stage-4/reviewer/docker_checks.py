@@ -183,6 +183,46 @@ def timed(label, fn, budget=1.0):
     return r
 
 
+def f2_probe(hi, rnd):
+    """Late scans were accepted on all deployments in groups separated by later-day requests; read 72 distinct cold
+    (as_of, known) pairs, exposures limit=500 and summary, one client, then (F2_CONC=1) the same with 49 in flight."""
+    from concurrent.futures import ThreadPoolExecutor
+    ks = sorted({hi - j for j in range(0, 8)})
+    pairs = [(a, k) for k in ks for a in range(max(0, k - 11), k + 1)]
+    rnd.shuffle(pairs)
+    pairs = pairs[:72]
+    worst = 0
+    tot = 0
+    lat = []
+    for a, k in pairs:
+        t = time.time()
+        r = exposures(OPS, q(limit=500, as_of=a, known=k))
+        assert r.status == 200, r
+        lat.append(time.time() - t)
+        t = time.time()
+        r = summary(q(as_of=a, known=k))
+        assert r.status == 200, r
+        lat.append(time.time() - t)
+    lat.sort()
+    print("INFO F2 solo: n=%d total=%.2fs p50=%.3f p95=%.3f max=%.3f" % (len(lat), sum(lat), lat[len(lat) // 2], lat[int(len(lat) * .95)], lat[-1]), flush=True)
+    ok("F2 probe solo: every first cold read <1s", lat[-1] < 1, f"max={lat[-1]:.3f}s")
+    if os.environ.get("F2_CONC"):
+        pairs2 = [(a, k) for k in ks for a in range(max(0, k - 13), k + 1)]
+        rnd.shuffle(pairs2)
+        pairs2 = [x for x in pairs2 if x not in set(pairs)][:72]
+        def one(i):
+            a, k = pairs2[i % len(pairs2)]
+            t = time.time()
+            r = (exposures(OPS, q(limit=500, as_of=a, known=k)) if i % 2 else summary(q(as_of=a, known=k)))
+            return r.status, time.time() - t
+        with ThreadPoolExecutor(49) as ex:
+            rs = list(ex.map(one, range(72 * 2)))
+        ts = sorted(x[1] for x in rs)
+        print("INFO F2 49 in flight: n=%d p50=%.3f p95=%.3f max=%.3f" % (len(ts), ts[len(ts) // 2], ts[int(len(ts) * .95)], ts[-1]), flush=True)
+        ok("F2 probe 49 in flight: all 200", all(x[0] == 200 for x in rs))
+        ok("F2 probe 49 in flight: max <1s", ts[-1] < 1, f"max={ts[-1]:.3f}s")
+
+
 def perf():
     import random
     from concurrent.futures import ThreadPoolExecutor
@@ -278,15 +318,24 @@ def perf():
         n_am += 1
     cur = summary().body["day"]
     ok(f"{n_am} amendments, worst latency <1s", worst_am < 1, f"worst={worst_am:.3f}s")
+    f2 = bool(os.environ.get("F2_ONLY"))
+    hi_now = cur
     for i in range(300):                                   # late scans (up to 14 days back), 30 packages
         plist = rnd.sample(pk, 30)
         ents = [(e, p, pools[e][rnd.randint(0, 29)]) for (e, p) in plist]
+        if f2 and i and i % 50 == 0:                       # F2 shape: a later-day request between groups of late scans
+            hi_now += 1
+            r0 = scan(f"d{(i * 11 + 1) % 300:03d}", hi_now, ents)
+            assert r0.status == 200, r0
         t = time.time()
-        r = scan(f"d{(i * 11) % 300:03d}", cur - rnd.randint(0, 14), ents)
+        r = scan(f"d{(i * 11) % 300:03d}", (hi_now if f2 else cur) - rnd.randint(0, 14), ents)
         worst_late = max(worst_late, time.time() - t)
         assert r.status == 200, r
         n_late += 1
     ok(f"{n_late} late scans x 30 packages, worst latency <1s", worst_late < 1, f"worst={worst_late:.3f}s")
+    if f2:
+        f2_probe(hi_now, rnd)
+        return
     for i in range(50):
         r = call("POST", f"/advisories/ADV{(i * 5 + 1) % 600:04d}/exploited", {"day": cur, "since": max(0, cur - 20 - i)}, token=FEED, key=fresh_key())
     open_pairs, after = [], None
@@ -386,7 +435,10 @@ def perf():
 
 
 try:
-    main()
+    if os.environ.get("F2_ONLY") and os.environ.get("NATIVE"):
+        perf()          # native single-client F2 probe against BASE_URL (no docker)
+    else:
+        main()
 except BaseException as exc:  # an exception must never turn into a green exit code
     import traceback
     traceback.print_exc()
