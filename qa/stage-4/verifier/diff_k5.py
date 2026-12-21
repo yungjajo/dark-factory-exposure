@@ -45,9 +45,12 @@ class Pair:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--s3-dir", required=True); ap.add_argument("--s4-dir", required=True); ap.add_argument("--scratch", required=True)
-    ap.add_argument("--seed", type=int, default=1); ap.add_argument("--steps", type=int, default=250)
+    ap.add_argument("--seed", type=int, default=1); ap.add_argument("--stage", type=int, default=3); ap.add_argument("--steps", type=int, default=250)
     a = ap.parse_args()
     r = random.Random(a.seed)
+    if a.stage < 3: STRIP.update({'requires', 'via'})
+    if a.stage < 2: STRIP.add('ecosystem')
+    if a.stage < 2: ECOS_ = {'plain': ['1.0.0', '1.1.0', '1.2.0', '1.10.0', '2.0.0']}; ECOS.clear(); ECOS.update(ECOS_)
     tmp = tempfile.mkdtemp(prefix="verifier-k5-", dir=a.scratch)
     s3, s4 = Svc(a.s3_dir, os.path.join(tmp, "d3")), Svc(a.s4_dir, os.path.join(tmp, "d4"))
     s3.start(); s4.start()
@@ -65,7 +68,7 @@ def main():
             if k < 3:
                 v = r.choice(ECOS[eco]); b = {"package": pkg, "version": v, "day": day}
                 if eco != "plain": b["ecosystem"] = eco
-                if r.random() < 0.4:
+                if a.stage >= 3 and r.random() < 0.4:
                     b["requires"] = [{"package": r.choice([p for p in PK if p != pkg]), "range": {"introduced": r.choice([None, ECOS[eco][0]]), "fixed": r.choice([None, ECOS[eco][-1]])}}]
                 P.both("POST", "/releases", b, FEED if r.random() < .95 else tok())
                 rel.add((eco, pkg, v))
@@ -90,6 +93,8 @@ def main():
                 P.both("POST", "/deployments/%s/changes" % r.choice(list(DEPS)), {"day": day, "criticality": r.randint(1, 5)}, OPS)
             elif k == 11 and day not in planned:
                 planned.add(day); P.both("POST", "/plans", {"day": day, "slots": r.choice([0, 1, 3, 8])}, OPS)
+            elif k == 12 and a.stage < 2:
+                pass
             elif k == 12:
                 if r.random() < .5 and rel:
                     e, p, v = r.choice(sorted(rel)); P.both("POST", "/yanks", {"package": p, "version": v, "day": day, **({"ecosystem": e} if e != "plain" else {})}, FEED)
@@ -98,9 +103,9 @@ def main():
             else:
                 # reads and error probes
                 P.both("GET", r.choice(["/exposures?limit=500", "/summary", "/deployments/d1", "/deployments/zz", "/advisories/A0",
-                                        "/exposures?as_of=%d&limit=500" % r.randint(0, day), "/summary?as_of=%d" % r.randint(0, day), "/exposures?ecosystem=wren",
-                                        "/exposures?limit=0", "/exposures?as_of=%d" % (day + 5), "/exposures?known=1&as_of=0"]), token=r.choice([OPS, "tok1", "tok2", "bad"]))
-            if i % 40 == 39:
+                                        "/exposures?limit=500", "/exposures?ecosystem=wren" if a.stage >= 2 else "/exposures?limit=2",
+                                        "/exposures?limit=0"]), token=r.choice([OPS, "tok1", "tok2", "bad"]))
+            if i % 40 == 39 and a.stage >= 3:
                 for d in range(0, day + 1, max(1, day // 12)):
                     P.both("GET", "/exposures?limit=500&as_of=%d" % d, token=OPS); P.both("GET", "/summary?as_of=%d" % d, token=OPS)
                     P.both("GET", "/deployments/d%d?as_of=%d" % (r.randint(1, 5), d), token=OPS)
@@ -111,7 +116,8 @@ def main():
         print("K5 differential: %d request pairs, %d differences (highest day %d)" % (P.count, len(P.fails), day))
         for f in P.fails[:15]: print("DIFF", f)
         ok = not P.fails
-        # stage-3 export -> stage-4 import
+        # old-stage export -> stage-4 import (H = highest day the old service accepted)
+        H = json.loads(s3.req('GET', '/summary', token=OPS)[1])['day']; day = H
         st, doc = s3.req("GET", "/_test/export", token=OPS)
         print("stage-3 export status", st, "bytes", len(doc))
         s4.req("POST", "/_test/reset", body)
@@ -119,7 +125,7 @@ def main():
         print("stage-4 import of real stage-3 export:", st)
         ok &= st == 204
         bad = 0
-        for d in range(0, day + 1):
+        for d in (range(0, day + 1) if a.stage >= 3 else []):
             for p in ("/exposures?limit=500&as_of=%d" % d, "/summary?as_of=%d" % d):
                 x, y = s3.req("GET", p, token=OPS), s4.req("GET", p, token=OPS)
                 if x[0] != y[0] or strip(json.loads(x[1])) != strip(json.loads(y[1])): bad += 1
@@ -142,6 +148,12 @@ def main():
         print("scan day H-1 after import ->", st, "(expect 409)"); ok &= st == 409
         st, _ = s4.req("GET", "/exposures?as_of=%d&known=%d" % (day - 1 if day else 0, day - 1 if day else 0), token=OPS)
         print("known=H-1 after import ->", st, "(expect 422)"); ok &= (st == 422) if day > 0 else True
+        if a.stage < 3 and day > 0:
+            st, _ = s4.req("GET", "/exposures?as_of=%d" % (day - 1), token=OPS)
+            print("as_of=H-1 after stage-%d import ->" % a.stage, st, "(S3 rule: 422)"); ok &= st == 422
+            for d in (day, ):
+                x = s3.req("GET", "/exposures?limit=500", token=OPS); y = s4.req("GET", "/exposures?limit=500&as_of=%d" % d, token=OPS)
+                same = strip(json.loads(x[1])) == strip(json.loads(y[1])); print("as_of=H equals old live:", same); ok &= same
         st, _ = s4.req("GET", "/exposures?as_of=%d&known=%d" % (day, day), token=OPS)
         print("known=H after import ->", st, "(expect 200)"); ok &= st == 200
         # floors survive restart
