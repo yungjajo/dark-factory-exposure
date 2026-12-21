@@ -205,12 +205,12 @@ def perf():
     nreq = 0
     for (e, p) in pk:
         for j in range(30):
-            others = [q for q in byeco[e] if q != p]
+            others = [x_ for x_ in byeco[e] if x_ != p]
             rq = []
             if j % 3:
-                for q in rnd.sample(others, 10 if j % 3 == 1 else rnd.randint(1, 9)):
+                for qn in rnd.sample(others, 10 if j % 3 == 1 else rnd.randint(1, 9)):
                     a, b = sorted(rnd.sample(range(30), 2))
-                    rq.append({"package": q, "range": {"introduced": pools[e][a] if rnd.random() < .8 else None,
+                    rq.append({"package": qn, "range": {"introduced": pools[e][a] if rnd.random() < .8 else None,
                                                        "fixed": pools[e][b] if rnd.random() < .8 else None}})
             t = time.time()
             r = release(p, pools[e][j], 0, eco=e, requires=rq)
