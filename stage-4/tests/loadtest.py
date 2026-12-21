@@ -113,8 +113,54 @@ def main():
                 {"ecosystem": k[0], "package": k[1], "version": v} for k, v in sorted(m.items())]}, token="S", key="s-%s-%d" % (dep, day)))
         if day % 30 == 0:
             print("day", day, "summary", s.call("GET", "/summary", token="O")[1])
+    # stage 4: amendments, withdrawals, late flags, acceptances, late scans, `known` reads
+    cur = {}
+    for d in deps:
+        cur[d["deployment_id"]] = s.call("GET", "/deployments/" + d["deployment_id"], token="O")[1]["deployment"]["packages"]
+    live, after = [], None
+    while len(live) < 3000:
+        q = "/exposures?limit=500" + ("" if after is None else "&after=" + after)
+        page = s.call("GET", q, token="O")[1]
+        live += [(e["deployment_id"], e["advisory_id"]) for e in page["exposures"]]
+        if not page["has_more"]:
+            break
+        after = "%s/%s" % (live[-1])
+    print("live exposures read", len(live))
+    top = 180
+    for i in range(300):
+        p = rnd.choice(pkgs)
+        r = timed("amend", lambda: s.call("POST", "/advisories/A%03d/amendments" % i, {
+            "day": top, "severity": rnd.choice([10, 50, 80, 95])}, token="F", key="am%d" % i))
+        assert r[0] in (200, 409), r
+    for i in range(300, 600, 3):
+        r = timed("amend ranges", lambda: s.call("POST", "/advisories/A%03d/amendments" % i, {
+            "day": top, "ranges": [{"introduced": None, "fixed": None}]}, token="F", key="amr%d" % i))
+        assert r[0] in (200, 409, 422), r
+    for i in range(500, 530):
+        r = timed("withdraw", lambda: s.call("POST", "/advisories/A%03d/withdrawal" % i, {"day": top}, token="F", key="w%d" % i))
+        assert r[0] in (200, 409), r
+    for i in range(0, 120):
+        r = timed("flag since", lambda: s.call("POST", "/advisories/A%03d/exploited" % i, {"day": top, "since": rnd.randint(0, top)}, token="F", key="fl%d" % i))
+        assert r[0] in (200, 409), r
+    n_acc = 0
+    for i, (dep, adv) in enumerate(live[:3000]):
+        r = timed("acceptance", lambda: s.call("POST", "/acceptances", {"deployment_id": dep, "advisory_id": adv, "until": top + 5 + i % 60, "day": top}, token="O", key="ac%d" % i))
+        assert r[0] in (201, 409), r
+        n_acc += r[0] == 201
+    print("acceptances", n_acc)
+    for i in range(1000):
+        d = deps[rnd.randrange(300)]["deployment_id"]
+        packages = list(cur[d])
+        if packages and rnd.random() < 0.5:
+            packages.pop(rnd.randrange(len(packages)))
+        r = timed("late scan", lambda: s.call("POST", "/deployments/%s/scans" % d, {"day": top - rnd.randint(1, 14), "packages": packages}, token="S", key="ls%d" % i))
+        assert r[0] == 200, r
     # reading the past and the new fields, one at a time and 50 in flight
-    for day in (0, 1, 7, 45, 90, 179):
+    for day in (0, 1, 7, 45, 90, 170, 175, 179):
+        for k in (day, 179, 178):
+            if k >= day:
+                timed("known exposures", lambda: s.call("GET", "/exposures?limit=500&as_of=%d&known=%d" % (day, k), token="O"))
+                timed("known summary", lambda: s.call("GET", "/summary?as_of=%d&known=%d" % (day, k), token="O"))
         timed("as_of exposures", lambda: s.call("GET", "/exposures?limit=500&as_of=%d" % day, token="O"))
         timed("as_of summary", lambda: s.call("GET", "/summary?as_of=%d" % day, token="O"))
         timed("as_of deployment", lambda: s.call("GET", "/deployments/d007?as_of=%d" % day, token="O"))
@@ -129,6 +175,7 @@ def main():
                 timed("conc as_of exposures", lambda: s.call("GET", "/exposures?limit=500&as_of=%d" % d, token="O"))
                 timed("conc summary", lambda: s.call("GET", "/summary?as_of=%d" % d, token="O"))
                 timed("conc exposures", lambda: s.call("GET", "/exposures?limit=500", token="O"))
+                timed("conc known", lambda: s.call("GET", "/exposures?limit=500&as_of=%d&known=%d" % (d, min(179, d + j)), token="O"))
         except Exception as exc:  # noqa
             errors.append(exc)
     ts = [threading.Thread(target=reader, args=(i,)) for i in range(50)]
