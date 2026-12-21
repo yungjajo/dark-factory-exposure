@@ -87,6 +87,7 @@ class IndexTest(unittest.TestCase):
             if step % 10 == 9:
                 self.check(svc.state)
         self.check(svc.state)
+        self.check_day_free(svc.state)
         self.assertTrue(svc.state.late and sum(len(v) for v in svc.state.ev.values()) > 50)
         return svc
 
@@ -114,6 +115,19 @@ class IndexTest(unittest.TestCase):
                 for D in range(0, st.highest + 1):
                     self.assertEqual(st.open_dep(dep_id, D, excl),
                                      brute_open(alt, st.advisories, D), (dep_id, D, sorted(excl)))
+
+    def check_day_free(self, st):
+        """Leaving out the late scans of days after the day read changes nothing about it."""
+        for dep_id in st.dep_order:
+            late = [x for x in st.deployments[dep_id].snaps if x.day < x.hw]
+            if not late:
+                continue
+            full = frozenset(x.seq for x in late)
+            for D in range(0, st.highest + 1):
+                upto = frozenset(x.seq for x in late if x.day <= D)
+                if upto:
+                    self.assertEqual(st.open_dep(dep_id, D, full), st.open_dep(dep_id, D, upto),
+                                     (dep_id, D))
 
     def test_random_histories(self):
         for seed in range(1, 4):

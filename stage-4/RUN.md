@@ -117,15 +117,19 @@ produce the documents the upgrade imports must accept. They need nothing beyond 
   request rebuild that deployment's list. Checkpoints are built at start and after an import
   (start-to-healthy and import cost about 0.4 s more at that volume).
   A `known` view that drops late scans uses the deployment's history without them
-  (`State.alt_hist`): only the pairs that differ are kept, the open set is patched with them,
-  and the entry for one late scan is derived when that scan is accepted, so the first read does
-  not pay for it. On the same volume with a late scan on each of the 300 deployments, `known`
-  reads of 87 distinct `as_of`/`known` pairs took 392 ms in total (max 21 ms each, in-process);
-  a late scan costs 6 ms (median) to accept. Entries for several dropped scans of one
-  deployment, or after a later scan of that deployment, are derived on first use (about 4.5 ms
-  per deployment that changes 30 packages). The server freezes what it loaded and collects
-  garbage rarely (`gc.freeze`, `gc.set_threshold` in `app/server.py`): a full collection of the
-  loaded state paused requests for about 0.45 s.
+  (`State.alt_hist`): only the pairs that differ are kept (per package, so an advisory change
+  derives that package again), the open set is patched with them, and a scan of a day after
+  the day read changes nothing about it, so the set left out depends on `known` only.
+  The views without the late scans, one for every `known` that tells them apart, are derived
+  when a late scan is accepted (and a package again when an advisory on it changes), so a read
+  finds them ready. In-process, one client, on the setup of the verifier's `load_check.py`
+  (300 deployments, 538 advisories, 150 days, then late scans, acceptances and amendments, then
+  a late scan on each of the 300 deployments): 72 distinct cold `known`/`as_of` reads
+  (`/exposures?limit=500` and `/summary`) took 641 ms in total, max 32 ms each; a late scan takes
+  8-14 ms to accept, an amendment of ranges about 23 ms. Entries are derived on first use after
+  a later scan of the deployment, and when more than six distinct `known` classes exist. The
+  server freezes what it loaded and collects garbage rarely (`gc.freeze`, `gc.set_threshold` in
+  `app/server.py`): a full collection of the loaded state paused requests for about 0.45 s.
 * **Acceptances.** `POST /acceptances` stores `(deployment, advisory, from=day, until)`; an
   exposure is accepted on the days `from..until` of any acceptance of the pair (also a later
   exposure of the same pair). Accepted: `overdue` false, weight 0, `accepted_until` = highest

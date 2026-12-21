@@ -317,6 +317,8 @@ class State(object):
         self.accept = {}           # (deployment id, advisory id) -> [(from, until)]
         self.late = []             # late scans (Snap) in acceptance order; their hw never decreases
         self.late_hw = []
+        self._excl = {}            # first late scan left out -> {deployment id: frozenset of seqs}
+        self.pkg_gen = {}          # (eco, package) -> bumps on a publication, amendment, withdrawal
         self.floor = 0             # lowest accepted as_of (set by importing an older export)
         self.scan_floor = 0        # lowest accepted scan day and `known` (set by importing an export)
         self.adv_obj = []          # advisory index -> Adv (an index is small and never reused)
@@ -508,12 +510,18 @@ class State(object):
             else:
                 cur.pop(e & EV_MASK, None)
         if excl:
-            for ix, ivs, starts in self.alt_hist(self.deployments[dep_id], excl)[2]:
-                i = bisect.bisect_right(starts, day) - 1
-                if i >= 0 and (ivs[i][1] is None or ivs[i][1] > day):
-                    cur[ix] = starts[i]
-                else:
-                    cur.pop(ix, None)
+            ent = self.alt_hist(self.deployments[dep_id], excl)
+            if ent[3] <= day:      # scans of later days change nothing about this day
+                flat = ent[4]
+                if flat is None:
+                    flat = ent[4] = [t for pc in ent[2].values() for t in pc[1]]
+                bis = bisect.bisect_right
+                for ix, ivs, starts in flat:
+                    i = bis(starts, day) - 1
+                    if i >= 0 and (ivs[i][1] is None or ivs[i][1] > day):
+                        cur[ix] = starts[i]
+                    else:
+                        cur.pop(ix, None)
         return cur
 
     def warm(self):
@@ -631,8 +639,10 @@ class State(object):
         self.reg_adv(adv)
         self.adv_by_pkg.setdefault(adv.package, []).append(adv.id)
         self.adv_gen += 1
+        self.pkg_gen[adv.package] = self.pkg_gen.get(adv.package, 0) + 1
         for dep_id in sorted(self.ever.get(adv.package, ())):
             self._recompute(self.deployments[dep_id], adv)
+        self._refresh_alt(adv.package)
 
     def _a_amend(self, e):
         adv = self.advisories[e["id"]]
@@ -644,8 +654,10 @@ class State(object):
         self.rel_epoch += 1
         self.adv_gen += 1
         if ranges is not None:
+            self.pkg_gen[adv.package] = self.pkg_gen.get(adv.package, 0) + 1
             for dep_id in sorted(self.ever.get(adv.package, ())):
                 self._recompute(self.deployments[dep_id], adv)
+            self._refresh_alt(adv.package)
 
     def _a_withdraw(self, e):
         adv = self.advisories[e["id"]]
@@ -653,8 +665,10 @@ class State(object):
         self.safe_cache.pop(adv.id, None)
         self.rel_epoch += 1
         self.adv_gen += 1
+        self.pkg_gen[adv.package] = self.pkg_gen.get(adv.package, 0) + 1
         for dep_id in sorted(self.ever.get(adv.package, ())):
             self._recompute(self.deployments[dep_id], adv)
+        self._refresh_alt(adv.package)
 
     def _a_exploited(self, e):
         adv = self.advisories[e["id"]]
@@ -693,9 +707,10 @@ class State(object):
             self.late_hw.append(snap.hw)
             # the past (days from the scan's day on) may read differently now
             self._kthr = None
+            self._excl = {}
             self._sum_cache.clear()
             if self.live:
-                self.alt_hist(dep, frozenset((snap.seq,)))
+                self._prepare_alt(dep)
 
     def _insert_scan(self, dep, snap):
         """Put a scan in moment order, derive the exposures that it changes."""
@@ -926,28 +941,57 @@ class State(object):
         return rows, more
 
     # -- the past (as_of < highest) and what was known (known < highest) ----------------
-    def excluded(self, day, known):
-        """{deployment id: frozenset of scan seqs} left out of the view of `known` for a read
-        of `day`: the late scans of that day or earlier that were accepted after the first
-        request with a day above `known`."""
+    def excluded(self, known):
+        """{deployment id: frozenset of scan seqs} left out of the view of `known`: the late
+        scans accepted after the first request with a day above `known`.  A scan of a day after
+        the day read changes nothing about that day, so the day read does not matter."""
         if known is None or not self.late:
             return {}
         i = bisect.bisect_right(self.late_hw, known)
-        out = {}
-        for s in self.late[i:]:
-            if s.day <= day:
-                out.setdefault(s.dep, set()).add(s.seq)
-        return {d: frozenset(v) for d, v in out.items()}
+        if i >= len(self.late):
+            return {}
+        c = self._excl.get(i)
+        if c is None:
+            out = {}
+            for x in self.late[i:]:
+                out.setdefault(x.dep, set()).add(x.seq)
+            c = self._excl[i] = {d: frozenset(v) for d, v in out.items()}
+        return c
+
+    def _prepare_alt(self, dep):
+        """A late scan was accepted: derive the views of this deployment without the late
+        scans, for every `known` that tells the late scans apart, so that a read finds them."""
+        hw = self.late_hw
+        firsts = [0] + [j for j in range(1, len(hw)) if hw[j - 1] < hw[j]]
+        if len(firsts) > 6:
+            return
+        for i in firsts:
+            ex = frozenset(x.seq for x in self.late[i:] if x.dep == dep.id)
+            if ex:
+                self.alt_hist(dep, ex)
 
     def alt_hist(self, dep, excl):
-        """The exposure history of a deployment without the scans in `excl` (late scans): the
-        pairs that differ from the deployment's history, {advisory id: intervals}.  Leaving a
-        scan out changes the timeline of a package only where that scan changed the package (its
-        version differs from the scan before it in the full order), so only the pairs of those
-        packages are derived again; the rest is the deployment's history."""
+        """The exposure history of a deployment without the scans in `excl` (late scans), as an
+        entry [dep gen, advisory gen, {package: [package gen, pairs]}, first day of the scans
+        left out, the pairs of all packages as one list or None].  The pairs are those
+        that differ from the deployment's history, (advisory index, intervals, opened days).
+        Leaving a scan out changes the timeline of a package only where that scan changed the
+        package (its version differs from the scan before it in the full order), so only the
+        pairs of those packages are derived again; the rest is the deployment's history.  A
+        publication, amendment or withdrawal on a package derives only that package again."""
         key = (dep.id, excl)
         ent = self._alt.get(key)
-        if ent is not None and ent[0] == dep.gen and ent[1] == self.adv_gen:
+        if ent is not None and ent[0] == dep.gen:
+            if ent[1] != self.adv_gen:
+                pg = self.pkg_gen
+                kept = None
+                for pkg, pc in ent[2].items():
+                    if pc[0] != pg.get(pkg, 0):
+                        if kept is None:
+                            kept = [x for x in dep.snaps if x.seq not in excl]
+                        ent[2][pkg] = self._alt_piece(dep, kept, pkg)
+                        ent[4] = None
+                ent[1] = self.adv_gen
             return ent
         snaps = dep.snaps
         affected = set()
@@ -964,23 +1008,40 @@ class State(object):
                         affected.add(p)
             prev = x
         kept = [x for x in snaps if x.seq not in excl]
-        patch = []
-        main = self.hist[dep.id]
-        for pkg in affected:
-            segs = build_segs(kept, pkg)
-            for aid in self.adv_by_pkg.get(pkg, ()):
-                ivs = pair_intervals(segs, self.advisories[aid].cover)
-                if ivs != main.get(aid, []):
-                    patch.append((self.advisories[aid].ix, ivs, [r[0] for r in ivs]))
-        ent = (dep.gen, self.adv_gen, patch)
+        ent = [dep.gen, self.adv_gen, {pkg: self._alt_piece(dep, kept, pkg) for pkg in affected},
+               min((x.day for x in snaps if x.seq in excl), default=0), None]
         if len(self._alt) >= 1024:
             self._alt.clear()
         self._alt[key] = ent
         return ent
 
+    def _refresh_alt(self, pkg):
+        """The advisories of a package changed: derive that package again in the views without
+        late scans that are kept, so the next read finds them ready."""
+        if not self.live or not self._alt:
+            return
+        gen = self.pkg_gen.get(pkg, 0)
+        for (dep_id, excl), ent in self._alt.items():
+            pc = ent[2].get(pkg)
+            dep = self.deployments[dep_id]
+            if pc is not None and pc[0] != gen and ent[0] == dep.gen:
+                ent[2][pkg] = self._alt_piece(dep, [x for x in dep.snaps if x.seq not in excl], pkg)
+                ent[4] = None
+
+    def _alt_piece(self, dep, kept, pkg):
+        segs = build_segs(kept, pkg)
+        main = self.hist[dep.id]
+        out = []
+        for aid in self.adv_by_pkg.get(pkg, ()):
+            adv = self.advisories[aid]
+            ivs = pair_intervals(segs, adv.cover)
+            if ivs != main.get(aid, []):
+                out.append((adv.ix, ivs, [r[0] for r in ivs]))
+        return [self.pkg_gen.get(pkg, 0), out]
+
     def list_exposures_at(self, day, known, team, dep_filter, limit, after, eco=None):
         known = self.kclass(known)
-        excl = self.excluded(day, known)
+        excl = self.excluded(known)
         if dep_filter is not None:
             order = [dep_filter]
         elif team is not None:
@@ -1068,7 +1129,7 @@ class State(object):
         ck = (day, known)
         c = self._sum_cache.get(ck)
         if c is None:
-            c = self._sum_cache[ck] = self._sum_all(day, known, self.excluded(day, known))
+            c = self._sum_cache[ck] = self._sum_all(day, known, self.excluded(known))
             if len(self._sum_cache) > 512:
                 self._sum_cache.clear()
                 self._sum_cache[ck] = c
