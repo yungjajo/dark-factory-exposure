@@ -60,6 +60,18 @@ class TestRandomHistories(unittest.TestCase):
                 for (a, k), (e, s) in frozen.items():
                     self.assertEqual(view_exposures(a, k), e, ("K2", seed, a, k))
 
+    def test_random_histories_interleaved_reads_with_late_scans_and_advisory_changes(self):
+        """Reads of the past between every few requests (so any per-view cache is warm when the next late scan,
+        publication, amendment or withdrawal arrives): everything must still equal the model (K1-K4, R5-R8)."""
+        for seed in range(201, 201 + max(3, SEEDS // 3)):
+            with self.subTest(seed=seed):
+                h = History(seed, ndeps=3, late_prob=0.5, accept_prob=0.15)
+                for i in range(NOPS):
+                    h.step()
+                    if i % 6 == 5:
+                        h.compare_all(12)
+                h.compare_all(PAIRS)
+
     def test_random_history_idempotent_replays_change_nothing(self):
         h = History(7).run(40)
         n_log = len(h.m.log)
