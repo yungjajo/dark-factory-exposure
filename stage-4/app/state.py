@@ -187,7 +187,7 @@ class Adv(object):
     __slots__ = ("id", "package", "ranges_out", "ranges", "severity", "likelihood",
                  "published_day", "pub_seq", "exploited_day", "flag_day",
                  "pub_ranges_out", "pub_severity", "amends", "withdrawn", "amended_day",
-                 "cover", "sev_days", "sev_vals")
+                 "cover", "sev_days", "sev_vals", "ix")
 
     def __init__(self, adv_id, package, ranges_out, ranges, severity, likelihood, published_day,
                  pub_seq, exploited_day=None, flag_day=None):
@@ -209,6 +209,7 @@ class Adv(object):
         self.cover = [(published_day, pub_seq, ranges)]   # what it covers, by moment
         self.sev_days = [published_day]
         self.sev_vals = [severity]
+        self.ix = -1                      # position in State.adv_obj (the exposure index uses it)
 
     def amend(self, day, seq, ranges_out, ranges, severity):
         self.amends.append((day, seq, ranges_out, severity))
@@ -249,6 +250,17 @@ class Adv(object):
             "amended_day": self.amended_day,
             "withdrawn_day": None if self.withdrawn is None else self.withdrawn[0],
         }
+
+
+# The exposure index.  Every deployment keeps its exposure intervals as one sorted list of
+# events, each an integer ((day * 2 + kind) << EV_BITS) | advisory index, kind 0 = an exposure
+# closed on that day, kind 1 = an exposure opened (a close sorts before an open of the same day).
+# The open set at the end of day D is the replay of the events up to D; every EV_STEP events a
+# checkpoint holds the open set so a replay is short.  A read of any past day costs a few
+# checkpoint copies per deployment instead of a walk over every interval ever recorded.
+EV_BITS = 24
+EV_MASK = (1 << EV_BITS) - 1
+EV_STEP = 128
 
 
 def weight(crit, sev, exploited, fix_by, day):
@@ -307,7 +319,13 @@ class State(object):
         self.late_hw = []
         self.floor = 0             # lowest accepted as_of (set by importing an older export)
         self.scan_floor = 0        # lowest accepted scan day and `known` (set by importing an export)
-        self._open_cache = collections.OrderedDict()   # (day, excluded) -> open exposures (past days only)
+        self.adv_obj = []          # advisory index -> Adv (an index is small and never reused)
+        self.ev = {}               # deployment id -> sorted exposure events (see EV_*)
+        self.cps = {}              # deployment id -> checkpoints: open sets after every EV_STEP events
+        self._chg = []             # (deployment, advisory, old, new) intervals not yet in `ev`
+        self._bulk = False
+        self.accept_deps = set()   # deployments with at least one acceptance
+        self._kthr = None          # sorted values that tell two `known` values apart
         self._sum_cache = {}                           # (day, excluded, known) -> summary (past days only)
         self._alt = {}             # (deployment id, excluded seqs) -> (dep gen, adv gen, hist, ids)
         self.plans = {}            # day -> plan dict
@@ -372,12 +390,16 @@ class State(object):
             self.exp_ids[did] = []
             self.hist[did] = {}
             self.hist_ids[did] = []
+            self.ev[did] = []
+            self.cps[did] = []
 
     # -------------------------------------------------------------- exposures
     def _set_hist(self, dep_id, aid, ivs):
         """Replace the exposures of one deployment to one advisory."""
         h = self.hist[dep_id]
         old = h.get(aid)
+        if not self._bulk and (old or ivs) and old != ivs:
+            self._chg.append((dep_id, aid, old, ivs))
         if ivs:
             if old is None:
                 bisect.insort(self.hist_ids[dep_id], aid)
@@ -399,8 +421,129 @@ class State(object):
     def _recompute(self, dep, adv):
         self._set_hist(dep.id, adv.id, pair_intervals(dep.segs_for(adv.package), adv.cover))
 
+    def reg_adv(self, adv):
+        adv.ix = len(self.adv_obj)
+        self.adv_obj.append(adv)
+        self.advisories[adv.id] = adv
+
+    def _events(self, ix, ivs, start):
+        out = []
+        for o, c in ivs[start:]:
+            out.append((((o << 1) | 1) << EV_BITS) | ix)
+            if c is not None:
+                out.append(((c << 1) << EV_BITS) | ix)
+        return out
+
+    def _ix_rebuild(self, dep_id):
+        ev = []
+        for aid, ivs in self.hist[dep_id].items():
+            ev.extend(self._events(self.advisories[aid].ix, ivs, 0))
+        ev.sort()
+        self.ev[dep_id] = ev
+        self.cps[dep_id] = []
+
+    def _flush(self):
+        """Bring the event lists up to date with the intervals that changed."""
+        chg = self._chg
+        self._chg = []
+        by = {}
+        for d, aid, old, new in chg:
+            by.setdefault(d, []).append((aid, old, new))
+        for d, lst in by.items():
+            if len(lst) > 6:
+                self._ix_rebuild(d)
+                continue
+            ev = self.ev[d]
+            low = len(ev)
+            for aid, old, new in lst:
+                ix = self.advisories[aid].ix
+                k = 0
+                if old and new:
+                    m = min(len(old), len(new))
+                    while k < m and old[k] == new[k]:
+                        k += 1
+                if old:
+                    for e in self._events(ix, old, k):
+                        i = bisect.bisect_left(ev, e)
+                        del ev[i]
+                        if i < low:
+                            low = i
+                if new:
+                    for e in self._events(ix, new, k):
+                        i = bisect.bisect_left(ev, e)
+                        ev.insert(i, e)
+                        if i < low:
+                            low = i
+            del self.cps[d][low // EV_STEP:]
+
+    def open_dep(self, dep_id, day, excl=None):
+        """{advisory index: opened day} of the exposures of a deployment open at the end of
+        `day`; `excl`: late scans (seqs) left out."""
+        ev = self.ev[dep_id]
+        n = bisect.bisect_right(ev, (((day << 1) | 1) << EV_BITS) | EV_MASK)
+        j = n // EV_STEP
+        cps = self.cps[dep_id]
+        while len(cps) < j:
+            cur = cps[-1].copy() if cps else {}
+            s = len(cps) * EV_STEP
+            for e in ev[s:s + EV_STEP]:
+                if (e >> EV_BITS) & 1:
+                    cur[e & EV_MASK] = e >> (EV_BITS + 1)
+                else:
+                    cur.pop(e & EV_MASK, None)
+            cps.append(cur)
+        cur = cps[j - 1].copy() if j else {}
+        for e in ev[j * EV_STEP:n]:
+            if (e >> EV_BITS) & 1:
+                cur[e & EV_MASK] = e >> (EV_BITS + 1)
+            else:
+                cur.pop(e & EV_MASK, None)
+        if excl:
+            patch = self.alt_hist(self.deployments[dep_id], excl)[2]
+            for aid, ivs in patch.items():
+                ix = self.advisories[aid].ix
+                cur.pop(ix, None)
+                for o, c in ivs:
+                    if o <= day and (c is None or c > day):
+                        cur[ix] = o
+                        break
+        return cur
+
+    def warm(self):
+        """Build every checkpoint now, so that the first read of the past is not the one that
+        pays for them."""
+        for dep_id in self.dep_order:
+            self.open_dep(dep_id, self.highest)
+
+    def kclass(self, known):
+        """`known` reduced to what tells it apart from the others: the same answer for the
+        same class (None: everything that was ever accepted is known)."""
+        if known is None:
+            return None
+        t = self._kthr
+        if t is None:
+            v = set(self.late_hw)
+            for a in self.advisories.values():
+                if a.flag_day is not None:
+                    v.add(a.flag_day)
+            t = self._kthr = sorted(v)
+        if not t or known >= t[-1]:
+            return None
+        i = bisect.bisect_right(t, known)
+        return t[i - 1] if i else -1
+
     def rebuild_all(self):
         """Derive every exposure from the scans and advisories (import)."""
+        self._bulk = True
+        try:
+            self._rebuild_all()
+        finally:
+            self._bulk = False
+        self._chg = []
+        for dep_id in self.dep_order:
+            self._ix_rebuild(dep_id)
+
+    def _rebuild_all(self):
         for dep in self.deployments.values():
             pkgs = set()
             for s in dep.snaps:
@@ -444,6 +587,8 @@ class State(object):
         if t != "idem":
             self.nseq += 1
         getattr(self, "_a_" + t)(e)
+        if self._chg:
+            self._flush()
         i = e.get("i")
         if i:
             self.idem[(i[0], i[1])] = (i[2], i[3], i[4])
@@ -476,7 +621,7 @@ class State(object):
         ranges_out, ranges = parse_ranges(eco, a["ranges"])
         adv = Adv(a["advisory_id"], (eco, a["package"]), ranges_out, ranges, a["severity"],
                   a["likelihood"], e["day"], self.nseq)
-        self.advisories[adv.id] = adv
+        self.reg_adv(adv)
         self.adv_by_pkg.setdefault(adv.package, []).append(adv.id)
         self.adv_gen += 1
         for dep_id in sorted(self.ever.get(adv.package, ())):
@@ -509,10 +654,12 @@ class State(object):
         since = e.get("since")
         adv.exploited_day = e["day"] if since is None else since
         adv.flag_day = e["day"]
+        self._kthr = None
         self._sum_cache.clear()      # a flag can say that a past day was exploited already
 
     def _a_accept(self, e):
         self.accept.setdefault((e["dep"], e["adv"]), []).append((e["day"], e["until"]))
+        self.accept_deps.add(e["dep"])
         self.acc_log.append({"deployment_id": e["dep"], "advisory_id": e["adv"],
                              "day": e["day"], "until": e["until"], "seq": self.nseq})
 
@@ -538,8 +685,7 @@ class State(object):
             self.late.append(snap)
             self.late_hw.append(snap.hw)
             # the past (days from the scan's day on) may read differently now
-            for k in [k for k in self._open_cache if k[0] >= day]:
-                del self._open_cache[k]
+            self._kthr = None
             self._sum_cache.clear()
 
     def _insert_scan(self, dep, snap):
@@ -729,9 +875,7 @@ class State(object):
                 "exploited_open": expl, "risk": risk}
 
     def summary(self):
-        exp = self.exp
-        return self._summarize(((d, a, o) for d in self.dep_order for a, o in exp[d].items()),
-                               self.highest, None)
+        return self._sum_all(self.highest, None, {})
 
     def list_exposures(self, team, dep_filter, limit, after, eco=None):
         if dep_filter is not None:
@@ -787,10 +931,11 @@ class State(object):
         return {d: frozenset(v) for d, v in out.items()}
 
     def alt_hist(self, dep, excl):
-        """The exposure history of a deployment without the scans in `excl` (late scans).
-        Leaving a scan out changes the timeline of a package only where that scan changed the
-        package (its version differs from the scan before it in the full order), so only the
-        pairs of those packages are derived again; the rest is the deployment's history."""
+        """The exposure history of a deployment without the scans in `excl` (late scans): the
+        pairs that differ from the deployment's history, {advisory id: intervals}.  Leaving a
+        scan out changes the timeline of a package only where that scan changed the package (its
+        version differs from the scan before it in the full order), so only the pairs of those
+        packages are derived again; the rest is the deployment's history."""
         key = (dep.id, excl)
         ent = self._alt.get(key)
         if ent is not None and ent[0] == dep.gen and ent[1] == self.adv_gen:
@@ -810,82 +955,108 @@ class State(object):
                         affected.add(p)
             prev = x
         kept = [x for x in snaps if x.seq not in excl]
-        h = dict(self.hist[dep.id])
+        h = {}
         for pkg in affected:
             segs = build_segs(kept, pkg)
             for aid in self.adv_by_pkg.get(pkg, ()):
-                ivs = pair_intervals(segs, self.advisories[aid].cover)
-                if ivs:
-                    h[aid] = ivs
-                else:
-                    h.pop(aid, None)
-        ent = (dep.gen, self.adv_gen, h, sorted(h))
+                h[aid] = pair_intervals(segs, self.advisories[aid].cover)
+        ent = (dep.gen, self.adv_gen, h)
         if len(self._alt) >= 512:
             self._alt.clear()
         self._alt[key] = ent
         return ent
 
-    def open_at(self, day, excl):
-        """[(deployment id, advisory id, opened day)] open at the end of `day`, in list order."""
-        ekey = tuple(sorted(excl.items(), key=lambda kv: kv[0]))
-        ck = (day, tuple((d, tuple(sorted(s))) for d, s in ekey))
-        c = self._open_cache.get(ck)
-        if c is not None:
-            self._open_cache.move_to_end(ck)
-            return c
-        out = []
-        for dep_id in self.dep_order:
-            ex = excl.get(dep_id)
-            if ex:
-                _g, _a, h, ids = self.alt_hist(self.deployments[dep_id], ex)
-            else:
-                h = self.hist[dep_id]
-                ids = self.hist_ids[dep_id]
-            for aid in ids:
-                for rec in h[aid]:
-                    if rec[0] <= day and (rec[1] is None or rec[1] > day):
-                        out.append((dep_id, aid, rec[0]))
-                        break
-        self._open_cache[ck] = out
-        while len(self._open_cache) > 6:
-            self._open_cache.popitem(last=False)
-        return out
-
     def list_exposures_at(self, day, known, team, dep_filter, limit, after, eco=None):
+        known = self.kclass(known)
         excl = self.excluded(day, known)
-        items = self.open_at(day, excl)
-        start = 0
-        if after is not None:
-            start = bisect.bisect_right(items, after, key=lambda t: (t[0], t[1]))
         if dep_filter is not None:
-            start = max(start, bisect.bisect_left(items, dep_filter, key=lambda t: t[0]))
+            order = [dep_filter]
+        elif team is not None:
+            order = self.team_deps.get(team, [])
+        else:
+            order = self.dep_order
+        start = 0
+        after_adv = None
+        if after is not None:
+            start = bisect.bisect_left(order, after[0])
+            after_adv = after[1]
         rows = []
         more = False
-        for idx in range(start, len(items)):
-            dep_id, aid, opened = items[idx]
-            if dep_filter is not None and dep_id != dep_filter:
-                if dep_id > dep_filter:
-                    break
-                continue
+        obj = self.adv_obj
+        for idx in range(start, len(order)):
+            dep_id = order[idx]
             dep = self.deployments[dep_id]
             if team is not None and dep.team != team:
                 continue
-            adv = self.advisories[aid]
-            if eco is not None and adv.package[0] != eco:
+            ex = excl.get(dep_id)
+            cur = self.open_dep(dep_id, day, ex)
+            if not cur:
                 continue
-            if len(rows) >= limit:
-                more = True
+            items = sorted((obj[ix].id, o) for ix, o in cur.items())
+            lo = 0
+            if after_adv is not None and dep_id == after[0]:
+                lo = bisect.bisect_right(items, after_adv, key=lambda t: t[0])
+            snap = None
+            for j in range(lo, len(items)):
+                aid, opened = items[j]
+                adv = self.advisories[aid]
+                if eco is not None and adv.package[0] != eco:
+                    continue
+                if len(rows) >= limit:
+                    more = True
+                    break
+                if snap is None:
+                    snap = dep.snap_at(day, ex)
+                rows.append(self.expo_row(dep, adv, opened, snap, day, known))
+            if more:
                 break
-            rows.append(self.expo_row(dep, adv, opened, dep.snap_at(day, excl.get(dep_id)),
-                                      day, known))
         return rows, more
 
+    def _sum_all(self, day, known, excl):
+        """The summary of the open exposures at the end of `day`."""
+        obj = self.adv_obj
+        accept = self.accept_deps
+        info = {}                  # advisory index -> (severity weight, days to fix, exploited)
+        n = overdue = expl = risk = 0
+        for dep_id in self.dep_order:
+            cur = self.open_dep(dep_id, day, excl.get(dep_id))
+            if not cur:
+                continue
+            dep = self.deployments[dep_id]
+            crit = dep.values_at(day)[0]
+            if dep_id in accept:
+                sub = self._summarize([(dep_id, obj[ix].id, o) for ix, o in cur.items()], day, known)
+                n += sub["open_exposures"]
+                overdue += sub["overdue"]
+                expl += sub["exploited_open"]
+                risk += sub["risk"]
+                continue
+            r = 0
+            for ix, o in cur.items():
+                t = info.get(ix)
+                if t is None:
+                    adv = obj[ix]
+                    sev = adv.sev_at(day)
+                    ed = adv.exploited_day
+                    ex = ed is not None and ed <= day and (known is None or adv.flag_day <= known)
+                    t = info[ix] = (sev * 10 if ex else sev, severity_sla(sev), 1 if ex else 0)
+                b = t[0]
+                if o + t[1] < day:
+                    overdue += 1
+                    b *= 5
+                r += b
+                expl += t[2]
+            n += len(cur)
+            risk += crit * r
+        return {"day": day, "open_exposures": n, "overdue": overdue,
+                "exploited_open": expl, "risk": risk}
+
     def summary_at(self, day, known):
-        excl = self.excluded(day, known)
-        ck = (day, tuple(sorted((d, tuple(sorted(s))) for d, s in excl.items())), known)
+        known = self.kclass(known)
+        ck = (day, known)
         c = self._sum_cache.get(ck)
         if c is None:
-            c = self._sum_cache[ck] = self._summarize(self.open_at(day, excl), day, known)
+            c = self._sum_cache[ck] = self._sum_all(day, known, self.excluded(day, known))
             if len(self._sum_cache) > 512:
                 self._sum_cache.clear()
                 self._sum_cache[ck] = c
@@ -1080,7 +1251,9 @@ class State(object):
             if (type(doc) is dict and doc.get("format") == V3_FORMAT
                     and type(doc.get("version")) is int and doc["version"] == V3_VERSION):
                 doc, legacy = cls.convert_stage3(doc)
-            return cls._from_doc(doc, legacy)
+            st = cls._from_doc(doc, legacy)
+            st.warm()
+            return st
         except Invalid:
             raise
         except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
@@ -1249,7 +1422,7 @@ class State(object):
                 if wday < last_day:
                     fail("withdrawal is in day order")
                 adv.withdraw(wday, seq_of(w["seq"]))
-            st.advisories[aid] = adv
+            st.reg_adv(adv)
             st.adv_by_pkg.setdefault(adv.package, []).append(aid)
 
         # scans: in moment order for every deployment ----------------------
@@ -1332,6 +1505,7 @@ class State(object):
                 fail("bad acceptance window")
             sq = seq_of(c["seq"])
             st.accept.setdefault((c["deployment_id"], c["advisory_id"]), []).append((cday, until))
+            st.accept_deps.add(c["deployment_id"])
             st.acc_log.append({"deployment_id": c["deployment_id"], "advisory_id": c["advisory_id"],
                                "day": cday, "until": until, "seq": sq})
 

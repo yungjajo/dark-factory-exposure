@@ -82,6 +82,7 @@ class Service(object):
             self.state = State.from_doc(doc)
         for e in entries:
             self.state.apply(e)
+        self.state.warm()
         if self.store.entries_since_snapshot > 5000:
             self.store.write_snapshot(self.state.to_doc())
         self.ready = True

@@ -103,9 +103,23 @@ produce the documents the upgrade imports must accept. They need nothing beyond 
   request accepted after it has a day of at least `K+1` except a late scan, so the view differs
   from the plain one only by the late scans accepted after highest passed `K` (`hw > K`) and by
   an `exploited` flag whose request day is above `K`. Views without such scans are the cached
-  plain ones; views that drop late scans re-derive the history of the deployments concerned
-  (`State.alt_hist`, cached per deployment and generation). `known` equal to the highest
-  accepted day is the plain view.
+  plain ones; views that drop late scans re-derive the history of the pairs that those scans
+  changed (`State.alt_hist`, cached per deployment and generation) and patch the open set with
+  them. `known` values that no late scan or flag tells apart are one view (`State.kclass`).
+  `known` equal to the highest accepted day is the plain view.
+* **Reads of the past are indexed.** Each deployment keeps its exposure intervals as one sorted
+  list of open/close events plus a checkpoint of the open set every 128 events
+  (`State.open_dep`); a read of any `as_of` replays at most 128 events per deployment, a
+  `GET /exposures` stops after `limit + 1` rows and a `GET /summary` is one pass over the open
+  exposures. Cold, on 300 deployments / 54,000 pairs / 724,000 intervals / 25,000 open
+  exposures (in-process, one request): exposures about 1 ms, summary 4-8 ms. A change of a
+  pair's intervals edits the events in place; more than six pairs of one deployment in one
+  request rebuild that deployment's list. Checkpoints are built at start and after an import
+  (start-to-healthy and import cost about 0.4 s more at that volume).
+  Not covered by the index: a `known` view that drops late scans re-derives the pairs those
+  scans changed. A late scan that changes 30 packages costs about 4.5 ms per deployment on first
+  use, so a summary that drops such scans on all 300 deployments costs about 1.4 s once (then it
+  is cached, until the next late scan).
 * **Acceptances.** `POST /acceptances` stores `(deployment, advisory, from=day, until)`; an
   exposure is accepted on the days `from..until` of any acceptance of the pair (also a later
   exposure of the same pair). Accepted: `overdue` false, weight 0, `accepted_until` = highest
@@ -290,10 +304,10 @@ Latency of one request at a time (seconds; p50 / p95 / p99 / max):
 | late scan | 1000 | 0.006 | 0.028 | 0.033 | 0.048 |
 | scan | 5949 | 0.008 | 0.029 | 0.041 | 0.071 |
 | plan (180 plans, 40 slots) | 180 | 0.178 | 0.394 | 0.553 | 0.618 |
-| `GET /exposures?as_of=` (cold) | 8 | 0.020 | 0.043 | 0.043 | 0.043 |
-| `GET /summary?as_of=` (cold) | 8 | 0.023 | 0.038 | 0.038 | 0.038 |
-| `GET /exposures?as_of=&known=` (cold, late scans dropped) | 23 | 0.012 | 0.086 | 0.104 | 0.104 |
-| `GET /summary?as_of=&known=` (cold) | 23 | 0.023 | 0.052 | 0.068 | 0.068 |
+| `GET /exposures?as_of=` (cold, before the index) | 8 | 0.020 | 0.043 | 0.043 | 0.043 |
+| `GET /summary?as_of=` (cold, before the index) | 8 | 0.023 | 0.038 | 0.038 | 0.038 |
+| `GET /exposures?as_of=&known=` (cold, late scans dropped, before the index) | 23 | 0.012 | 0.086 | 0.104 | 0.104 |
+| `GET /summary?as_of=&known=` (cold, before the index) | 23 | 0.023 | 0.052 | 0.068 | 0.068 |
 
 With 50 client threads in one Python process reading in a tight loop (new connection per
 request) every read class sat at p50 0.3-0.8 s, p99 1.0-1.4 s, max 1.4 s: that is 50 requests
