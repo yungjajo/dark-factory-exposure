@@ -567,9 +567,12 @@ class Service(object):
             entry = {"t": "scan", "dep": dep.id, "day": day,
                      "packages": [[n[0], n[1], t] for n, (_k, t) in pkgs]}
             view = st.dep_view(dep)
-            view["packages"] = [{"ecosystem": n[0], "package": n[1], "version": t}
-                                for n, (_k, t) in pkgs]
-            view["last_scan_day"] = day
+            if dep.last_scan_day is None or day >= dep.last_scan_day:
+                # what the deployment runs is what its last scan (in moment order) reported; a
+                # late scan changes that only until the later scan
+                view["packages"] = [{"ecosystem": n[0], "package": n[1], "version": t}
+                                    for n, (_k, t) in pkgs]
+                view["last_scan_day"] = day
             return entry, 200, {"deployment": view}
 
         return self._mutate(st, caller, "POST", "/deployments/%s/scans" % dep.id, body,

@@ -172,7 +172,7 @@ class TestVia(Case):
         self.assertEqual(e["via"], ["api", "worker"])
         self.assertEqual([k for k in e], ["deployment_id", "advisory_id", "ecosystem", "package",
                                           "version", "via", "opened_day", "fix_by", "exploited",
-                                          "overdue"])
+                                          "overdue", "accepted_until"])
 
     def test_top_level_itself_chain_diamond(self):
         for p in ("a", "b", "c", "d", "lone"):
@@ -813,7 +813,7 @@ class TestAsOf(Case):
         self.s.restart()
         self.assertEqual({d: self.at(d) for d in range(0, 6)}, before)
         st, doc = self.s.call("GET", "/_test/export")
-        self.assertEqual((doc["format"], doc["version"], doc["as_of_floor"]), ("exposure-stage3-state", 3, 0))
+        self.assertEqual((doc["format"], doc["version"], doc["as_of_floor"]), ("exposure-stage4-state", 4, 0))
         self.assertEqual(self.s.call("POST", "/_test/import", doc)[0], 204)
         self.assertEqual({d: self.at(d) for d in range(0, 6)}, before)
         self.assertEqual(self.s.call("GET", "/_test/export")[1], doc)
@@ -980,7 +980,7 @@ class TestStage2Import(Case):
         self.assertEqual(after["/deployments/d1"], before["/deployments/d1"])
         self.assertEqual(len(after["/exposures"]["exposures"]), len(before["/exposures"]["exposures"]))
         for a, b in zip(after["/exposures"]["exposures"], before["/exposures"]["exposures"]):
-            self.assertEqual({k: v for k, v in a.items() if k != "via"}, b)
+            self.assertEqual({k: v for k, v in a.items() if k not in ("via", "accepted_until")}, b)
         self.assertEqual(after["/exposures"]["exposures"][0]["via"], ["libz"])    # nothing requires anything
         # every release requires nothing
         for r in self.s.call("GET", "/_test/export")[1]["releases"]:

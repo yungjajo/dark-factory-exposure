@@ -663,7 +663,7 @@ class TestStage1Import(Case):
 
         after = {p: self.s.get("ops", p)[1] for p in before}
         self.assertEqual(after["/summary"], before["/summary"])
-        strip = lambda o: json.loads(re.sub(r', "via": \["libz"\]', "", re.sub(r'"ecosystem": "plain", ', "", json.dumps(o))))
+        strip = lambda o: json.loads(re.sub(r', "accepted_until": null', "", re.sub(r', "via": \["libz"\]', "", re.sub(r'"ecosystem": "plain", ', "", json.dumps(o)))))
         self.assertEqual(strip(after["/deployments/d1"]), before["/deployments/d1"])
         self.assertEqual(strip(after["/deployments/d2"]), before["/deployments/d2"])
         self.assertEqual(strip(after["/exposures"]), before["/exposures"])
@@ -696,7 +696,7 @@ class TestStage1Import(Case):
         self.assertEqual(st, 201, b)
         # a second round trip: export from stage 2 and import it again
         st, doc2 = self.s.call("GET", "/_test/export")
-        self.assertEqual(doc2["format"], "exposure-stage3-state")
+        self.assertEqual(doc2["format"], "exposure-stage4-state")
         self.assertEqual(self.s.call("POST", "/_test/import", doc2)[0], 204)
         self.assertEqual(self.s.get("ops", "/summary")[1]["day"], 10)
 
