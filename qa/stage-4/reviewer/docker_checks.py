@@ -62,8 +62,9 @@ def main():
         if h is None:
             print(sh("docker", "logs", NAME, check=False).stdout)
             return
-        suites()
-        durability()
+        if not os.environ.get("SKIP_SUITES"):
+            suites()
+            durability()
         perf()
         stats = sh("docker", "stats", "--no-stream", "--format", "{{.MemUsage}} {{.CPUPerc}}", NAME).stdout.strip()
         print("INFO docker stats after run:", stats)
@@ -435,7 +436,7 @@ def perf():
 
 
 try:
-    if os.environ.get("F2_ONLY") and os.environ.get("NATIVE"):
+    if os.environ.get("NATIVE"):
         perf()          # native single-client F2 probe against BASE_URL (no docker)
     else:
         main()
