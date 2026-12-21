@@ -128,7 +128,9 @@ produce the documents the upgrade imports must accept. They need nothing beyond 
   (`/exposures?limit=500` and `/summary`) took 641 ms in total, max 32 ms each; a late scan takes
   8-14 ms to accept, an amendment of ranges about 23 ms. Entries are derived on first use after
   a later scan of the deployment, and when more than six distinct `known` classes exist. The
-  server freezes what it loaded and collects garbage rarely (`gc.freeze`, `gc.set_threshold` in
+  server sets the thread switch interval to 0.5 ms (`sys.setswitchinterval`; with the default 5 ms
+  and 50 clients in flight the worst request of a cold read class took 1.0 s, now 0.4 s), freezes
+  what it loaded and collects garbage rarely (`gc.freeze`, `gc.set_threshold` in
   `app/server.py`): a full collection of the loaded state paused requests for about 0.45 s.
 * **Acceptances.** `POST /acceptances` stores `(deployment, advisory, from=day, until)`; an
   exposure is accepted on the days `from..until` of any acceptance of the pair (also a later

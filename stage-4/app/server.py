@@ -113,6 +113,10 @@ class Server(ThreadingHTTPServer):
 def main():
     port = int(os.environ.get("PORT", "8080"))
     data_dir = os.environ.get("DATA_DIR", "/data")
+    # With the default 5 ms a thread that holds the service lock and computes is made to wait
+    # for the GIL by every thread that parses a request, and with 50 clients in flight a 10 ms
+    # request took up to a second; at 0.5 ms the worst of 50 in flight went from 1.0 s to 0.4 s.
+    sys.setswitchinterval(0.0005)
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))  # every response is already durable
     service = Service(data_dir)
     httpd = Server(("0.0.0.0", port), Handler)
