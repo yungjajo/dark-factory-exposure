@@ -1,13 +1,13 @@
-# Exposure — Stage 3: build and run
+# Exposure — Stage 4: build and run
 
 Python 3.12, **standard library only** (no runtime dependency to download or justify).
-Run all commands from this directory (`stage-3/`).
+Run all commands from this directory (`stage-4/`).
 
 ## Build and start (one command each)
 
 ```sh
-docker build -t exposure-stage3 .
-docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-stage3
+docker build -t exposure-stage4 .
+docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-stage4
 ```
 
 `GET http://localhost:8080/health` answers `200` once the journal has been replayed (`503`
@@ -30,8 +30,14 @@ mount a volume (`-v exposure-data:/data`); a plain `docker restart` / `docker ki
 ## Dev tests
 
 ```sh
-python -B -m unittest discover -s tests -v      # stage-1/2 suites (API, versions, durability, import/export, dashboard) and
-                                                 # test_stage3.py: requires, via, rule 3/4 against a brute-force oracle, as_of, stage-2 import
+python -B -m unittest discover -s tests -v      # stage-1/2/3 suites (API, versions, durability, import/export, dashboard, requires,
+                                                 # via, rule 3/4 against a brute-force oracle, as_of) and, for stage 4:
+                                                 #   test_stage4.py        amendments, withdrawals, since, late scans, acceptances, known,
+                                                 #                         failed upgrades, import of a real stage-3 export
+                                                 #   test_stage4_model.py  random histories against a naive model (tests/model4.py): late
+                                                 #                         scans, known, restart, export/import (MODEL_N, MODEL_STEPS, MODEL_SEED)
+                                                 #   test_stage4_plan.py   the planner oracle with acceptances, amendments, withdrawals, late scans
+                                                 #   test_stage4_diff.py   K5: a workload without any stage-4 feature against the real ../stage-3
 python -B tests/loadtest.py                      # section 2 maximum volume over HTTP (requires on every release, as_of reads, 50 readers)
 python -B tests/plan_stress.py [REQ] [SLOTS]     # planner timing at maximum volume, in process; prints how often the time valve fired
                                                  # (INJECT=1 adds the spec's libz/api/worker example to three deployments)
@@ -39,7 +45,7 @@ ORACLE_N=600 ORACLE_SEED=7 python -B -m unittest discover -s tests -p test_stage
 ```
 
 The tests start the real service as a subprocess in a temporary data dir and kill it hard to
-prove restart durability. They also start the real `../stage-1` and `../stage-2` services to
+prove restart durability. They also start the real `../stage-1`, `../stage-2` and `../stage-3` services to
 produce the documents the upgrade imports must accept. They need nothing beyond Python 3.12.
 
 ## Stage 3 at a glance
@@ -76,6 +82,73 @@ produce the documents the upgrade imports must accept. They need nothing beyond 
   this service's own export, so it survives export/import and restarts.
 * Stage 2 contracts are unchanged: ecosystems, slots, yanks, freezes, `GET /exposures?ecosystem=`,
   the dashboard (`/dashboard`, no token; `via` is an extra field it ignores).
+
+## Stage 4 at a glance
+
+* **Moments.** Every accepted state-changing request has a `seq` (acceptance order); requests are
+  ordered by `(day, seq)`. Every scan remembers `hw`, the highest accepted day before it (a scan
+  is *late* when its day is below it). For every (deployment, advisory) pair the list of
+  exposures `[opened_day, closed_day | null]` is recomputed from scratch from the deployment's
+  scans and the advisory's publication / amendments / withdrawal in moment order
+  (`app/state.py: pair_intervals`) whenever one of them changes; an exposure that closes and
+  holds again (also on one day) is a new exposure. `fix_by`, `overdue`, weights, `exploited`
+  and `accepted_until` are worked out when a day is read, from `opened_day`, the severity on that
+  day, the criticality on that day, the flag and the acceptances.
+* **Late scans.** A scan may be up to 14 days below the highest accepted day (`409 stale_time`
+  below that; every other request: below the highest day). It is placed in moment order; the
+  deployment runs what its last scan in that order reported, and `last_scan_day` is the highest
+  scan day. The answer to a scan is the deployment as it is after it.
+* **`known`.** `known=K` (with `as_of=D`, `D <= K <= highest`) leaves out, from the plain "as it is
+  known now" view of day `D`, what was accepted after the first request with a day above `K`. Any
+  request accepted after it has a day of at least `K+1` except a late scan, so the view differs
+  from the plain one only by the late scans accepted after highest passed `K` (`hw > K`) and by
+  an `exploited` flag whose request day is above `K`. Views without such scans are the cached
+  plain ones; views that drop late scans re-derive the history of the deployments concerned
+  (`State.alt_hist`, cached per deployment and generation). `known` equal to the highest
+  accepted day is the plain view.
+* **Acceptances.** `POST /acceptances` stores `(deployment, advisory, from=day, until)`; an
+  exposure is accepted on the days `from..until` of any acceptance of the pair (also a later
+  exposure of the same pair). Accepted: `overdue` false, weight 0, `accepted_until` = highest
+  `until` covering the day read. `open_exposures` and `exploited_open` still count it. The planner
+  leaves accepted-on-the-plan-day exposures off its list (and so off rule 4).
+* **Failed upgrades.** Nothing assumes an upgrade happened: a plan changes nothing, and a scan
+  that reports what the deployment ran before is accepted and only moves `last_scan_day`.
+* **Upgrades.** `POST /_test/import` takes this service's documents (`exposure-stage4-state`,
+  version 4), the stage-3 service's (`exposure-stage3-state`), the stage-2 service's and the
+  stage-1 service's. The v4 document carries every request with its `seq`, the scans' `hw`,
+  amendments, withdrawals, flags (`flag_day` = request day, `exploited_day` = `since`),
+  acceptances, the `as_of` floor and the **scan floor**. Documents of older services: no
+  amendments / withdrawals / acceptances, nothing late, the scan floor is the document's highest
+  day: a scan below it is `409 stale_time` and `known` below it is `422` (`as_of` floors as
+  before). Exposures are derived from the scans and advisories of the document (a stage-3
+  document's `exposures` list is checked against what is derived). Completed responses are
+  replayed byte for byte from what is stored (nothing is re-rendered, so no new field appears in
+  a replayed old response).
+
+## Assumptions of stage 4 (where the specification is silent; all reversible)
+
+* **A1** a late scan may report a release dated after the scan's day (`unknown_release` is judged
+  when the scan is accepted).
+* **A2** order of the `409`s on advisory requests (after `stale_time`): `withdrawn`, then
+  (flag only) `already_exploited`, then `before_publication`. `422` for the body (including
+  `since`) comes first; an unknown advisory in the path is `404` before the body.
+* **A3** an amendment applies field by field: an omitted `ranges` / `severity` keeps the last
+  value; an amendment that changes nothing is accepted and still sets `amended_day`.
+* **A4** accepted exposures are counted in `open_exposures` and (if exploited) in `exploited_open`,
+  not in `overdue`, and weigh 0.
+* **A5** floors: after importing a document of an older service a scan with a day below the
+  document's highest day is `409 stale_time` and `known` below it is `422`, for stage-1/2 documents
+  as well (the specification only says it for stage 3).
+* **A6** an acceptance of a withdrawn advisory is `409 not_exposed` (there is no exposure).
+* **A7** `known` is not part of `GET /deployments/{id}` (the parameter is ignored there).
+* **A8** an `exploited` flag with `since` is a fact from day `since` on, whatever its request
+  day: `as_of=D` shows the advisory exploited when `since <= D` (also when the flag was made
+  after `D`), and `known=K` knows the flag when its request day is at most `K`.
+* **A9** the export of this service has no `exposures` list: the exposures are derived on import.
+* **A10** `GET /_test/export` of a service that accepted late scans keeps their order of
+  acceptance (`seq`), so import restores `known` answers exactly.
+* **A11** check order for `POST /acceptances`: token, caller, body (`422`, ids must be well formed),
+  repeated key, `stale_time`, then `404` (unknown deployment / another team's), then `409 not_exposed`.
 
 ## Assumptions (where the specification is ambiguous)
 
@@ -180,7 +253,7 @@ Stage-1/2 assumptions A1-A11 below still hold. Stage 3 adds:
 * **A8 — ranges.** Both `introduced` and `fixed` keys are required in every range (each may
   be `null`).
 
-## Limits observed (stage 3 maximum volume, local subprocess, one run)
+## Limits observed (stage 3 maximum volume, local subprocess, one run; stage 4 numbers below)
 
 `tests/loadtest.py`: 300 deployments × 30 packages over four ecosystems, 3,000 releases each
 requiring up to six other packages of its ecosystem, 600 advisories, 20 yanks, ~43 freezes,
