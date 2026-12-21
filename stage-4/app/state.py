@@ -787,27 +787,40 @@ class State(object):
         return {d: frozenset(v) for d, v in out.items()}
 
     def alt_hist(self, dep, excl):
-        """The exposure history of a deployment without the scans in `excl`."""
+        """The exposure history of a deployment without the scans in `excl` (late scans).
+        Leaving a scan out changes the timeline of a package only where that scan changed the
+        package (its version differs from the scan before it in the full order), so only the
+        pairs of those packages are derived again; the rest is the deployment's history."""
         key = (dep.id, excl)
         ent = self._alt.get(key)
         if ent is not None and ent[0] == dep.gen and ent[1] == self.adv_gen:
             return ent
-        snaps = [s for s in dep.snaps if s.seq not in excl]
-        pkgs = set()
-        for s in snaps:
-            pkgs.update(s.packages)
-        h = {}
-        for pkg in pkgs:
-            advs = self.adv_by_pkg.get(pkg)
-            if not advs:
-                continue
-            segs = build_segs(snaps, pkg)
-            for aid in advs:
+        snaps = dep.snaps
+        affected = set()
+        prev = EMPTY_SNAP
+        for x in snaps:
+            if x.seq in excl:
+                a, b = x.packages, prev.packages
+                for p, e in a.items():
+                    f = b.get(p)
+                    if f is None or f[0] != e[0]:
+                        affected.add(p)
+                for p in b:
+                    if p not in a:
+                        affected.add(p)
+            prev = x
+        kept = [x for x in snaps if x.seq not in excl]
+        h = dict(self.hist[dep.id])
+        for pkg in affected:
+            segs = build_segs(kept, pkg)
+            for aid in self.adv_by_pkg.get(pkg, ()):
                 ivs = pair_intervals(segs, self.advisories[aid].cover)
                 if ivs:
                     h[aid] = ivs
+                else:
+                    h.pop(aid, None)
         ent = (dep.gen, self.adv_gen, h, sorted(h))
-        if len(self._alt) >= 64:
+        if len(self._alt) >= 512:
             self._alt.clear()
         self._alt[key] = ent
         return ent
