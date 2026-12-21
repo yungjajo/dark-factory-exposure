@@ -324,6 +324,7 @@ class State(object):
         self.cps = {}              # deployment id -> checkpoints: open sets after every EV_STEP events
         self._chg = []             # (deployment, advisory, old, new) intervals not yet in `ev`
         self._bulk = False
+        self.live = False          # a late scan prepares the view without itself once serving
         self.accept_deps = set()   # deployments with at least one acceptance
         self._kthr = None          # sorted values that tell two `known` values apart
         self._sum_cache = {}                           # (day, excluded, known) -> summary (past days only)
@@ -439,8 +440,13 @@ class State(object):
         for aid, ivs in self.hist[dep_id].items():
             ev.extend(self._events(self.advisories[aid].ix, ivs, 0))
         ev.sort()
+        old = self.ev[dep_id]
+        keep = 0                   # checkpoints that cover only events that did not change
+        n = min(len(ev), len(old)) // EV_STEP
+        while keep < n and ev[keep * EV_STEP:(keep + 1) * EV_STEP] == old[keep * EV_STEP:(keep + 1) * EV_STEP]:
+            keep += 1
         self.ev[dep_id] = ev
-        self.cps[dep_id] = []
+        del self.cps[dep_id][keep:]
 
     def _flush(self):
         """Bring the event lists up to date with the intervals that changed."""
@@ -475,6 +481,9 @@ class State(object):
                         if i < low:
                             low = i
             del self.cps[d][low // EV_STEP:]
+        if self.live:
+            for d in by:           # the checkpoints are ready before the next read needs them
+                self.open_dep(d, self.highest)
 
     def open_dep(self, dep_id, day, excl=None):
         """{advisory index: opened day} of the exposures of a deployment open at the end of
@@ -499,14 +508,12 @@ class State(object):
             else:
                 cur.pop(e & EV_MASK, None)
         if excl:
-            patch = self.alt_hist(self.deployments[dep_id], excl)[2]
-            for aid, ivs in patch.items():
-                ix = self.advisories[aid].ix
-                cur.pop(ix, None)
-                for o, c in ivs:
-                    if o <= day and (c is None or c > day):
-                        cur[ix] = o
-                        break
+            for ix, ivs, starts in self.alt_hist(self.deployments[dep_id], excl)[2]:
+                i = bisect.bisect_right(starts, day) - 1
+                if i >= 0 and (ivs[i][1] is None or ivs[i][1] > day):
+                    cur[ix] = starts[i]
+                else:
+                    cur.pop(ix, None)
         return cur
 
     def warm(self):
@@ -687,6 +694,8 @@ class State(object):
             # the past (days from the scan's day on) may read differently now
             self._kthr = None
             self._sum_cache.clear()
+            if self.live:
+                self.alt_hist(dep, frozenset((snap.seq,)))
 
     def _insert_scan(self, dep, snap):
         """Put a scan in moment order, derive the exposures that it changes."""
@@ -955,13 +964,16 @@ class State(object):
                         affected.add(p)
             prev = x
         kept = [x for x in snaps if x.seq not in excl]
-        h = {}
+        patch = []
+        main = self.hist[dep.id]
         for pkg in affected:
             segs = build_segs(kept, pkg)
             for aid in self.adv_by_pkg.get(pkg, ()):
-                h[aid] = pair_intervals(segs, self.advisories[aid].cover)
-        ent = (dep.gen, self.adv_gen, h)
-        if len(self._alt) >= 512:
+                ivs = pair_intervals(segs, self.advisories[aid].cover)
+                if ivs != main.get(aid, []):
+                    patch.append((self.advisories[aid].ix, ivs, [r[0] for r in ivs]))
+        ent = (dep.gen, self.adv_gen, patch)
+        if len(self._alt) >= 1024:
             self._alt.clear()
         self._alt[key] = ent
         return ent

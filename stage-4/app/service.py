@@ -83,6 +83,7 @@ class Service(object):
         for e in entries:
             self.state.apply(e)
         self.state.warm()
+        self.state.live = True
         if self.store.entries_since_snapshot > 5000:
             self.store.write_snapshot(self.state.to_doc())
         self.ready = True
@@ -187,6 +188,7 @@ class Service(object):
     # ------------------------------------------------------- reset / import
     def _reset(self, body):
         new = State.from_reset(body)
+        new.live = True
         with self.lock:
             self.store.write_snapshot(new.to_doc())
             self.state = new
@@ -195,6 +197,7 @@ class Service(object):
 
     def _import(self, body):
         new = State.from_doc(body)
+        new.live = True
         with self.lock:
             self.store.write_snapshot(new.to_doc())
             self.state = new

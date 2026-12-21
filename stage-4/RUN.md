@@ -116,10 +116,16 @@ produce the documents the upgrade imports must accept. They need nothing beyond 
   pair's intervals edits the events in place; more than six pairs of one deployment in one
   request rebuild that deployment's list. Checkpoints are built at start and after an import
   (start-to-healthy and import cost about 0.4 s more at that volume).
-  Not covered by the index: a `known` view that drops late scans re-derives the pairs those
-  scans changed. A late scan that changes 30 packages costs about 4.5 ms per deployment on first
-  use, so a summary that drops such scans on all 300 deployments costs about 1.4 s once (then it
-  is cached, until the next late scan).
+  A `known` view that drops late scans uses the deployment's history without them
+  (`State.alt_hist`): only the pairs that differ are kept, the open set is patched with them,
+  and the entry for one late scan is derived when that scan is accepted, so the first read does
+  not pay for it. On the same volume with a late scan on each of the 300 deployments, `known`
+  reads of 87 distinct `as_of`/`known` pairs took 392 ms in total (max 21 ms each, in-process);
+  a late scan costs 6 ms (median) to accept. Entries for several dropped scans of one
+  deployment, or after a later scan of that deployment, are derived on first use (about 4.5 ms
+  per deployment that changes 30 packages). The server freezes what it loaded and collects
+  garbage rarely (`gc.freeze`, `gc.set_threshold` in `app/server.py`): a full collection of the
+  loaded state paused requests for about 0.45 s.
 * **Acceptances.** `POST /acceptances` stores `(deployment, advisory, from=day, until)`; an
   exposure is accepted on the days `from..until` of any acceptance of the pair (also a later
   exposure of the same pair). Accepted: `overdue` false, weight 0, `accepted_until` = highest

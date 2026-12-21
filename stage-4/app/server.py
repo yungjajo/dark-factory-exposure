@@ -1,4 +1,5 @@
 """HTTP/1.1 transport (stdlib only): threaded, keep-alive, no logging."""
+import gc
 import os
 import signal
 import socket
@@ -119,6 +120,12 @@ def main():
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     service.load()  # /health answers 503 until the journal has been replayed
+    # The state is a large, long-lived heap without cycles: a full collection of it pauses every
+    # request for hundreds of milliseconds, so what was loaded is left out of it and the
+    # collector runs rarely (reference counting frees what requests allocate).
+    gc.collect()
+    gc.freeze()
+    gc.set_threshold(100000, 100, 1000)
     sys.stdout.write("exposure service ready on port %d\n" % port)
     sys.stdout.flush()
     try:
