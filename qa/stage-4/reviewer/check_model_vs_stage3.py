@@ -8,7 +8,7 @@ from hist4 import *
 import hist4
 svc = NativeService(os.path.join(ROOT, "stage-3"), 18315).start()
 class H3(History):
-    OPS=[o for o in History.OPS if o[0] in ("op_scan","op_advisory","op_flag","op_change","op_tick","op_yank","op_freeze","op_plan")]
+    STEPS=[o for o in History.STEPS if o[0] in ("op_scan","op_advisory","op_flag","op_change","op_tick","op_yank","op_freeze","op_plan")]
     def op_flag(self):
         v=self.m.live(); advs=[a for a in self.live_advs() if a["aid"] not in v.exploited_day]
         if not advs: return

@@ -251,12 +251,12 @@ class History:
         self.expect(r, 201, what=("freeze", dep, frm, until, day))
         self.m.freeze(dep, frm, until, day)
 
-    OPS = [("op_yank", 2), ("op_freeze", 3), ("op_scan", 30), ("op_advisory", 8), ("op_amend", 9), ("op_withdraw", 3), ("op_flag", 5), ("op_change", 4),
+    STEPS = [("op_yank", 2), ("op_freeze", 3), ("op_scan", 30), ("op_advisory", 8), ("op_amend", 9), ("op_withdraw", 3), ("op_flag", 5), ("op_change", 4),
            ("op_tick", 5), ("op_accept", 9), ("op_stale_scan", 2), ("op_stale_other", 2), ("op_flag_before_publication", 1),
            ("op_plan", 3)]
 
     def step(self):
-        names, weights = zip(*self.OPS)
+        names, weights = zip(*self.STEPS)
         getattr(self, self.rnd.choices(names, weights)[0])()
 
     def run(self, n):

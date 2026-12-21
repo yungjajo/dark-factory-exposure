@@ -62,18 +62,18 @@ class TestRandomHistories(unittest.TestCase):
 
     def test_random_history_idempotent_replays_change_nothing(self):
         h = History(7).run(40)
-        before = h.snapshot(h.pairs(40))
         n_log = len(h.m.log)
         # replay a batch of earlier requests with their keys: nothing may change
         key = "rp-key"
         r1 = scan("d1", h.m.highest, [("libz", "1.0.0")], key=key)
         self.assertEqual(r1.status, 200)
         h.m.scan("d1", h.m.highest, [("plain", "libz", "1.0.0")])
-        before = h.snapshot(h.pairs(40))
+        pairs = h.pairs(40)
+        before = h.snapshot(pairs)
         for _ in range(5):
             r = scan("d1", h.m.highest, [("libz", "1.0.0")], key=key)
             self.assertEqual((r.status, r.raw), (r1.status, r1.raw))
-        self.assertEqual(h.snapshot(h.pairs(40)), before)
+        self.assertEqual(h.snapshot(pairs), before)
         h.compare_all(40)
 
 

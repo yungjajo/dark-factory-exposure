@@ -296,7 +296,7 @@ class TestFailedUpgrades(unittest.TestCase):
 
 # ------------------------------------------------------------------------------------------------ random histories
 class PlanHistory(History):
-    OPS = [o for o in History.OPS if o[0] != "op_plan"]
+    STEPS = [o for o in History.STEPS if o[0] != "op_plan"]
 
 
 class TestRandomPlans(unittest.TestCase):

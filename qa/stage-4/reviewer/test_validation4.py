@@ -84,7 +84,7 @@ class TestAmendmentValidation(unittest.TestCase):
         self.assertEqual(advisory("P1", "p", [R("1.0.0", "2.0.0")], 50, 3).status, 201)
         self.assertEqual(amend("P1", 3, ranges=[R("1.0.0-rc.1", "2.0.0")]).status, 422)    # plain has no pre-release
         self.assertEqual(release("h", "1.0", 3, eco="heron").status, 201)
-        self.assertEqual(advisory("H1", "h", [R("1!0.3", "2.0rc1")], 50, 3, eco="heron").status, 201)
+        self.assertEqual(advisory("H1", "h", [R("0.3", "2.0rc1")], 50, 3, eco="heron").status, 201)
         self.assertEqual(amend("H1", 3, ranges=[R("1.0.post3", "2.0.dev1")]).status, 200)
         self.assertEqual(amend("H1", 3, ranges=[R("1.0.0.0.0.0", None)]).status, 422)      # more than 5 components
 

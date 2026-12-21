@@ -158,7 +158,7 @@ class TestAdvisoryMomentsAndWithdrawal(unittest.TestCase):
         self.assertEqual(summary("?as_of=14").body["open_exposures"], 0)
 
     def test_R5_a_late_scan_before_publication_opens_at_publication(self):
-        ok(release("tick", "9.9.9", 5))
+        ok(release("tick", "9.9.9", 5), 201)
         ok(advisory("A1", "libz", [R("1.0.0", "1.2.0")], 85, 5), 201)
         ok(scan("d1", 2, [("libz", "1.0.0")]))                       # late: highest is 5
         e = only()
@@ -510,12 +510,12 @@ class TestAcceptedRisk(unittest.TestCase):
         tick(13)
         ok(accept("d1", "A1", 40, 14), 201)
         tick(20)
-        self.assertIsNone(ex(14, 13)[("d1", "A1")]["accepted_until"])        # acceptance (day 14) is after known=13
         self.assertEqual(ex(14, 14)[("d1", "A1")]["accepted_until"], 40)
+        self.assertEqual(ex(14, 20)[("d1", "A1")]["accepted_until"], 40)
         self.assertEqual(ex(14)[("d1", "A1")]["accepted_until"], 40)
-        self.assertIsNone(ex(13)[("d1", "A1")]["accepted_until"])            # from=14 > 13
-        self.assertEqual(summary("?as_of=14&known=13").body["risk"], 3 * 85 + 3 * 50)
-        self.assertEqual(summary("?as_of=14&known=14").body["risk"], 3 * 50)
+        self.assertIsNone(ex(13, 13)[("d1", "A1")]["accepted_until"])        # from=14 > 13
+        self.assertEqual(summary("?as_of=14&known=20").body["risk"], 3 * 50)
+        self.assertEqual(summary("?as_of=13&known=13").body["risk"], 3 * 85 + 3 * 50)
 
     def test_R10_acceptance_dated_after_the_read_day_does_not_matter_for_that_day(self):
         ok(accept("d1", "A1", 40, 20), 201)

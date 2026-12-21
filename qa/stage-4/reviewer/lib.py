@@ -6,6 +6,7 @@ Stage-3 additions (requires, as_of, native service launcher) are at the end of t
 """
 import functools
 import http.client
+import threading
 import json
 import os
 import re
@@ -42,6 +43,40 @@ class Resp:
             return None
 
 
+_tl = threading.local()
+
+
+def _roundtrip(host, port, timeout, method, path, data, h):
+    """One request over a kept-alive connection per (thread, host, port); retried once on a stale connection."""
+    pool = getattr(_tl, "pool", None)
+    if pool is None:
+        pool = _tl.pool = {}
+    for attempt in (0, 1):
+        c = pool.get((host, port))
+        fresh = c is None
+        if fresh:
+            c = pool[(host, port)] = http.client.HTTPConnection(host, port, timeout=timeout)
+        c.timeout = timeout
+        try:
+            c.request(method, path, body=data, headers=h)
+            r = c.getresponse()
+            raw = r.read().decode("utf-8", "replace")
+            hd = dict(r.getheaders())
+            if hd.get("Connection", "").lower() == "close":
+                c.close()
+                pool.pop((host, port), None)
+            return r, raw, hd
+        except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            c.close()
+            pool.pop((host, port), None)
+            if fresh or attempt:
+                raise
+        except BaseException:
+            c.close()
+            pool.pop((host, port), None)
+            raise
+
+
 def call(method, path, body=None, token=None, key=None, raw_body=None, headers=None, timeout=12, base=None):
     h = dict(headers or {})
     if token is not None:
@@ -59,14 +94,7 @@ def call(method, path, body=None, token=None, key=None, raw_body=None, headers=N
     if base:
         u = urllib.parse.urlparse(base)
         host, port = u.hostname, u.port or 80
-    c = http.client.HTTPConnection(host, port, timeout=timeout)
-    try:
-        c.request(method, path, body=data, headers=h)
-        r = c.getresponse()
-        raw = r.read().decode("utf-8", "replace")
-        hd = dict(r.getheaders())
-    finally:
-        c.close()
+    r, raw, hd = _roundtrip(host, port, timeout, method, path, data, h)
     try:
         parsed = json.loads(raw) if raw else None
     except Exception:
