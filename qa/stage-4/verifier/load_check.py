@@ -193,6 +193,24 @@ def main():
                 else: it += accept(w * 8 + i + 100, 1)
             mixed.append(it)
         lat, bad = run_class(port, "mixed", mixed, 50); record("mixed", 50, lat, bad)
+        # known view that must DROP late scans on all 300 deployments (F2 probe)
+        K = hi
+        post("/releases", {"package": "pkg00", "version": "9.%d.0" % rnd.randrange(10 ** 6), "day": K + 1}, FEED)
+        for j, d in enumerate(deps):
+            post("/deployments/%s/scans" % d, {"day": K - rnd.randint(0, 10), "packages": [{"package": p, "version": rnd.choice(vers[:28])} for p in rnd.sample(pk, 30)]}, SCAN)
+        hi = K + 1
+        kp = [(ao, kn) for kn in range(K, K - 6, -1) for ao in range(kn, max(kn - 12, -1), -1)]
+        rnd.shuffle(kp)
+        items = []
+        for w in range(50):
+            it = []
+            for i in range(8):
+                pr = kp[(w * 8 + i) % len(kp)]
+                it.append(("GET", ("/exposures?limit=500&" if i % 2 == 0 else "/summary?") + qs(pr), None, OPS))
+            items.append(it)
+        print("known-after-late-scan pairs available:", len(kp))
+        lat, bad = run_class(port, "known_dropping_late", [items[0]], 1); record("known_drop_late_solo", 1, lat, bad)
+        lat, bad = run_class(port, "known_dropping_late", items[1:], 49); record("known_drop_late", 49, lat, bad)
         # plans: unique days >= highest
         for nw, base in ((1, hi), (25, hi + 5)):
             items = [[("POST", "/plans", {"day": base + w, "slots": 50}, OPS)] for w in range(nw)]
