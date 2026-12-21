@@ -36,14 +36,18 @@ class C:
 
 
 def worker(port, cls, widx, items, barrier, q):
-    c = C(port); lat = []; bad = 0
+    c = C(port); lat = []; bad = 0; codes = {}
     barrier.wait()
     for i, (m, p, b, tok) in enumerate(items):
         key = "w%d-%s-%d-%s" % (widx, cls, i, os.getpid()) if m == "POST" else None
-        st, _, dt = c.req(m, p, b, tok, key)
+        st, body_, dt = c.req(m, p, b, tok, key)
         lat.append(dt)
-        if st >= 300: bad += 1
-    q.put((cls, lat, bad))
+        if st >= 300:
+            bad += 1
+            try: ec = json.loads(body_)["error"]["code"]
+            except Exception: ec = "?"
+            codes[(st, ec)] = codes.get((st, ec), 0) + 1
+    q.put((cls, lat, bad, codes))
 
 
 def pct(v, p):
@@ -64,6 +68,10 @@ def run_class(port, cls, per_worker_items, nworkers):
     res = [q.get() for _ in ps]
     for p in ps: p.join()
     lat = [x for r in res for x in r[1]]; bad = sum(r[2] for r in res)
+    tot = {}
+    for r in res:
+        for k, v in r[3].items(): tot[k] = tot.get(k, 0) + v
+    if tot: print("   non-2xx breakdown (%s):" % cls, {"%s %s" % k: v for k, v in tot.items()})
     return lat, bad
 
 
