@@ -737,6 +737,41 @@ class Plan(object):
                 return
 
 
+def slot_order(st, day, cands):
+    """Sort the walk's list by gain per slot.  For every (deployment, package) on the list the
+    target is the version, among the newer non-yanked ones that close the exposure, with the
+    most net gain (`net_gain`, oldest on a tie).  A non-plain package moved to one version takes
+    one slot on however many deployments, so its exposures rank by the sum of the gains of every
+    deployment with that target; a plain upgrade takes a slot of its own and ranks by its own
+    gain.  A slot's exposures stay together, by weight; then deployment id, then advisory id.
+    Rules 3 and 4 do not depend on the order: the walk and the set search still decide."""
+    target = {}             # (dep id, package) -> (gain, version key)
+    for c in cands:
+        dep_id, pkg, safe, i = c[1], c[3], c[4], c[5]
+        k = (dep_id, pkg)
+        if k in target:
+            continue
+        dep = st.deployments[dep_id]
+        best = None
+        for v in safe[i:]:
+            g = net_gain(st, dep, pkg, v, day)
+            if best is None or g > best[0]:
+                best = (g, v)
+        target[k] = best
+    group = {}              # slot -> summed gain
+    for (dep_id, pkg), (g, v) in target.items():
+        sk = (pkg, v, "") if pkg[0] != "plain" else (pkg, v, dep_id)
+        group[sk] = group.get(sk, 0) + max(g, 0)
+
+    def key(c):
+        dep_id, pkg = c[1], c[3]
+        v = target[(dep_id, pkg)][1]
+        sk = (pkg, v, "") if pkg[0] != "plain" else (pkg, v, dep_id)
+        return (-group[sk], sk, c[0], dep_id, c[2].id)
+
+    cands.sort(key=key)
+
+
 def make_plan(st, day, slots):
     deadline = time.monotonic() + TIME_BUDGET
     cands = []
@@ -747,7 +782,7 @@ def make_plan(st, day, slots):
         fix_by = opened + severity_sla(adv.severity)
         cands.append((-weight(dep.criticality, adv.severity, exploited, fix_by, day), dep.id, adv,
                       adv.package, safe, i))
-    cands.sort(key=lambda c: (c[0], c[1], c[2].id))
+    slot_order(st, day, cands)
     plan = Plan(st, day, slots, deadline)
     STATS["plans"] += 1
     try:
