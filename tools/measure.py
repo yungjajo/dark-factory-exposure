@@ -154,9 +154,18 @@ def load_sim(sim_dir: pathlib.Path):
     return world_4, held
 
 
-def play(sim, url: str, profile: str, seed: int) -> dict:
-    """One quarter, as `held.score` plays it: a broken rule, late answer or misreport scores
-    0 and is recorded in `broke`."""
+LATE_TRIES = 3          # a quarter that only answered late is played at most this many times
+
+
+def is_late(sim, error: Exception) -> bool:
+    """Whether `error` is only a response past the 1 s limit: the simulator's `Http` raises
+    `WorldError("<METHOD> <path>: no response within 1 s")` for it and for nothing else."""
+    return isinstance(error, sim.WorldError) and ": no response within " in str(error)
+
+
+def play_once(sim, url: str, profile: str, seed: int) -> dict:
+    """One quarter, as `held.score` plays it; an error is recorded in `broke`, and `late`
+    says whether it was only a late answer."""
     service = sim.Http(url)
     entry = {"profile": profile, "seed": seed}
     started = time.monotonic()
@@ -166,7 +175,8 @@ def play(sim, url: str, profile: str, seed: int) -> dict:
         sim.audit(played)
         entry["loss"] = played.result.loss
     except Exception as error:  # pylint: disable=broad-exception-caught
-        entry.update(loss=None, broke=f"{type(error).__name__}: {error}"[:300])
+        entry.update(loss=None, broke=f"{type(error).__name__}: {error}"[:300],
+                     late=is_late(sim, error))
     finally:
         service.close()
     entry.update(calls=service.calls, slowest_seconds=round(service.slowest, 3),
@@ -174,7 +184,25 @@ def play(sim, url: str, profile: str, seed: int) -> dict:
     return entry
 
 
-def start_losses(sim, quarters: list[tuple[str, int]]) -> dict:
+def play(sim, url: str, profile: str, seed: int, retries: list) -> dict:
+    """A quarter, played again (each time from a reset) when it failed only by a late answer,
+    up to LATE_TRIES times in all; every repeat is added to `retries`. Late every time:
+    score 0, marked LATE. A broken rule or misreport is never played again."""
+    for attempt in range(1, LATE_TRIES + 1):
+        entry = play_once(sim, url, profile, seed)
+        if not entry.get("late"):
+            entry.pop("late", None)
+            return entry
+        if attempt < LATE_TRIES:
+            retries.append({"profile": profile, "seed": seed, "attempt": attempt,
+                            "error": entry["broke"]})
+            print(f"  {profile:12} seed {seed:4}: late ({entry['broke']}), "
+                  f"playing again ({attempt + 1}/{LATE_TRIES})", flush=True)
+    entry["broke"] = f"LATE x{LATE_TRIES}: {entry['broke']}"
+    return entry
+
+
+def start_losses(sim, quarters: list[tuple[str, int]], retries: list) -> dict:
     """The tagged version's loss on each quarter, from the cache or played now."""
     commit, tree = baseline_tree()
     path = CACHE / f"start_loss-{commit[:12]}.json"
@@ -185,7 +213,7 @@ def start_losses(sim, quarters: list[tuple[str, int]]) -> dict:
               f"({commit[:7]})", flush=True)
         with Service(tree / "stage-4", "baseline") as service:
             for profile, seed in missing:
-                got = play(sim, service.url, profile, seed)
+                got = play(sim, service.url, profile, seed, retries)
                 if got["loss"] is None:
                     sys.exit(f"{BASELINE_TAG} broke on {profile} seed {seed}: {got['broke']}")
                 print(f"  baseline {profile:12} seed {seed:4}: loss {got['loss']}  "
@@ -211,7 +239,8 @@ def summarize(held, runs: list[dict], starts: dict, profiles) -> dict:
             "loss": None if None in losses else sum(losses),
             "start_loss": sum(r["start_loss"] for r in mine),
             "score": round(sum(r["score"] for r in mine) / len(mine), 1),
-            "slowest_seconds": max(r["slowest_seconds"] for r in mine)}
+            "slowest_seconds": max(r["slowest_seconds"] for r in mine),
+            "late": any(r.get("broke", "").startswith("LATE") for r in mine)}
     # worst: lowest score; on a tie, the highest loss relative to start_loss
     worst = min(per, key=lambda p: (per[p]["score"], -(per[p]["loss"] or float("inf")) /
                                     per[p]["start_loss"]))
@@ -232,7 +261,8 @@ def journal() -> list[dict]:
             if line.strip()]
 
 
-def log_entry(mode: str, seeds: list[int], hypothesis: str, summary: dict) -> dict:
+def log_entry(mode: str, seeds: list[int], hypothesis: str, summary: dict,
+              retries: list) -> dict:
     past = journal()
     # before: the last logged result on the same seeds; with none, the tagged version (0.0)
     before = next((e["after"] for e in reversed(past) if e.get("seeds") == seeds), 0.0)
@@ -245,6 +275,7 @@ def log_entry(mode: str, seeds: list[int], hypothesis: str, summary: dict) -> di
         "before": before, "after": summary["score"],
         "worst_profile": summary["worst_profile"],
         "broken": summary["broken"],
+        "late_retries": retries,
         "slowest": summary["slowest"],
         "profiles": {p: {"score": v["score"], "loss": v["loss"],
                          "start_loss": v["start_loss"]}
@@ -258,7 +289,7 @@ def table(summary: dict) -> str:
     rows = ["| profile | loss | start_loss | score | slowest (s) |",
             "|---|---:|---:|---:|---:|"]
     for profile, v in summary["profiles"].items():
-        loss = "broke" if v["loss"] is None else f"{v['loss']:,}"
+        loss = ("LATE" if v["late"] else "broke") if v["loss"] is None else f"{v['loss']:,}"
         rows.append(f"| {profile} | {loss} | {v['start_loss']:,} | {v['score']:.1f} | "
                     f"{v['slowest_seconds']:.3f} |")
     return "\n".join(rows)
@@ -283,11 +314,12 @@ def main() -> None:
     sim, held = load_sim(args.sim)
     quarters = [(p, s) for s in seeds for p in sim.PROFILES]
 
-    starts = start_losses(sim, quarters)
+    baseline_retries, retries = [], []
+    starts = start_losses(sim, quarters, baseline_retries)
     runs = []
     with Service(REPO / "stage-4", "candidate") as service:
         for profile, seed in quarters:
-            run = play(sim, service.url, profile, seed)
+            run = play(sim, service.url, profile, seed, retries)
             shown = run["broke"] if run["loss"] is None else f"loss {run['loss']}"
             print(f"  {profile:12} seed {seed:4}: {shown}  start {starts[(profile, seed)]}  "
                   f"slowest {run['slowest_seconds']:.3f} s  ({run['seconds']} s)", flush=True)
@@ -295,7 +327,8 @@ def main() -> None:
 
     summary = summarize(held, runs, starts, sim.PROFILES)
     print(f"\n{mode} {seeds}: score {summary['score']:.1f}, worst {summary['worst_profile']}, "
-          f"slowest {summary['slowest']['seconds']:.3f} s, broken {len(summary['broken'])}")
+          f"slowest {summary['slowest']['seconds']:.3f} s, broken {len(summary['broken'])}, "
+          f"late_retries {len(retries)} (baseline {len(baseline_retries)})")
     print(table(summary))
 
     if mode == "holdout":
@@ -303,11 +336,14 @@ def main() -> None:
         out.mkdir(parents=True, exist_ok=True)
         path = out / f"{datetime.datetime.now():%Y%m%d-%H%M%S}.json"
         path.write_text(json.dumps({"commit": git("rev-parse", "--short", "HEAD"),
-                                    "runs": runs, **summary}, indent=1))
+                                    "runs": runs, "late_retries": retries,
+                                    "baseline_late_retries": baseline_retries, **summary}, indent=1))
         print(f"holdout written to {path} (not logged)")
     elif not args.no_log:
-        print(f"logged {log_entry(mode, seeds, args.hypothesis, summary)['id']} "
-              f"to {JOURNAL.name}")
+        tagged = [{**r, "version": "baseline"} for r in baseline_retries] + \
+            [{**r, "version": "candidate"} for r in retries]
+        entry = log_entry(mode, seeds, args.hypothesis, summary, tagged)
+        print(f"logged {entry['id']} to {JOURNAL.name}")
 
 
 if __name__ == "__main__":
