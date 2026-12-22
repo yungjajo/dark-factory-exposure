@@ -66,15 +66,40 @@ def safe_versions(st, adv):
     return vs
 
 
+HORIZON_CAP = 14         # days: how far ahead the next window is looked for
+
+
+def next_chance(dep, day):
+    """Days from `day` to the deployment's next window on which it is not frozen, as known now
+    (windows and freezes the service has been told; at most HORIZON_CAP)."""
+    wset = dep.wset
+    for g in range(1, HORIZON_CAP + 1):
+        d = day + g
+        if d % 7 in wset and not dep.frozen(d):
+            return g
+    return HORIZON_CAP
+
+
+def loss_until(crit, sev, exploited, fix_by, day, gap):
+    """The weights (spec section 11) an exposure adds on days `day` .. `day + gap - 1` if it stays
+    open until the next chance: weight on `day` for each day, five times on the days past
+    `fix_by`.  Criticality, severity and the exploit flag are taken as they are now."""
+    w = weight(crit, sev, exploited, day, day)          # never overdue on its own day here
+    over = max(0, min(gap, day + gap - 1 - fix_by))
+    return w * (gap + 4 * over)
+
+
 def net_gain(st, dep, pkg, v, day):
-    """The weight on `day` of the deployment's open exposures on `pkg` that moving the package
-    to version `v` closes, less the weight of the exposures that `v` would open (advisories
+    """The loss until the deployment's next chance (`loss_until`) of its open exposures on
+    `pkg` that moving the package to version `v` closes, less that of the exposures that `v`
+    would open (advisories
     on `pkg` that cover `v` but not what the deployment runs).  Accepted exposures weigh 0
     (an acceptance of a pair also covers a later exposure of it); a new exposure's fix-by is
     `day` plus its severity's days, so it is not overdue."""
     held = st.exp[dep.id]
     cur = dep.packages[pkg][0]
     crit = dep.criticality
+    gap = next_chance(dep, day)
     gain = 0
     for aid in st.adv_by_pkg.get(pkg, ()):
         adv = st.advisories[aid]
@@ -84,13 +109,14 @@ def net_gain(st, dep, pkg, v, day):
             if adv.contains(v) or st.accepted_on(dep.id, aid, day):
                 continue
             exploited = adv.exploited_day is not None and adv.exploited_day <= day
-            gain += weight(crit, adv.severity, exploited,
-                           held[aid] + severity_sla(adv.severity), day)
+            gain += loss_until(crit, adv.severity, exploited,
+                               held[aid] + severity_sla(adv.severity), day, gap)
         elif adv.contains(v) and not adv.contains(cur):
             if st.accepted_on(dep.id, aid, day):
                 continue
             exploited = adv.exploited_day is not None and adv.exploited_day <= day
-            gain -= weight(crit, adv.severity, exploited, day + severity_sla(adv.severity), day)
+            gain -= loss_until(crit, adv.severity, exploited, day + severity_sla(adv.severity),
+                               day, gap)
     return gain
 
 
@@ -780,8 +806,8 @@ def make_plan(st, day, slots):
         # changed them has a day at most the plan's
         exploited = adv.exploited_day is not None and adv.exploited_day <= day
         fix_by = opened + severity_sla(adv.severity)
-        cands.append((-weight(dep.criticality, adv.severity, exploited, fix_by, day), dep.id, adv,
-                      adv.package, safe, i))
+        cands.append((-loss_until(dep.criticality, adv.severity, exploited, fix_by, day,
+                                  next_chance(dep, day)), dep.id, adv, adv.package, safe, i))
     slot_order(st, day, cands)
     plan = Plan(st, day, slots, deadline)
     STATS["plans"] += 1
