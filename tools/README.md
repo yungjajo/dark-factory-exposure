@@ -48,11 +48,47 @@ and never copied into the repo.
 * a quarter that fails only because an answer took more than 1 s is played again, at most twice
   (logged as `late_retries`); late three times it scores 0 and is marked LATE (for the tagged
   version the run stops). A broken rule is never played again: it scores 0 with its error;
-* prints a table (profile, loss, start_loss, score, slowest answer, late answers) and appends
-  an entry `Enn` to `experiments.jsonl`: commit, hypothesis, score before and after, worst
-  profile (`null` when two or more share the lowest score), broken rules, late retries and the
-  slowest answer with the number of late ones next to it. `--holdout` writes its results to the
+* prints a table (profile, loss, start_loss, score, mean signed change of loss, slowest
+  answer, late answers), the number of quarters better, worse and equal against the tagged
+  version and the worst quarter, and appends an entry `Enn` to `experiments.jsonl`: commit,
+  hypothesis, score before and after, worst profile (`null` when two or more share the lowest
+  score), broken rules, late retries, the slowest answer with the number of late ones next to
+  it, `counts`, `worst_quarter` and `quarters` (below). `--holdout` writes its results to the
   cache directory and never to the journal.
+
+### The score
+
+The score (`after`) is the mean of `held.quarter_score` over the quarters played, each scored
+against its own `start_loss`, as `held.score` works it out; a broken quarter scores 0. A
+profile's score is the mean over its quarters. It is never worked out from summed losses: a
+sum is dominated by the quarters with the largest loss. `profiles.*.loss` and `start_loss` are
+sums, for information only.
+
+Every quarter is in `quarters`: `loss`, `start_loss`, `score` (clipped to 0..100 as `held`
+does), `change_pct` = 100 × (loss − start_loss) / start_loss, signed and not clipped (negative:
+a lower loss), and `outcome` (`better`, `worse` or `equal`; a broken quarter is `worse`).
+`profiles.*.change_pct_mean` is the mean of `change_pct` over the profile's quarters.
+
+Entries before E05 have no `quarters`: their `reason` texts compare summed losses, and the gate
+treats them as having no per-quarter data.
+
+## gate.py
+
+Decides PRZYJĘTE or NIE PRZYJĘTE for one journal entry (DECISIONS.md lists the criteria; any
+missing data is NIE PRZYJĘTE). Run the tests on the entry's commit first, with `stage-4/`
+unchanged; they take about 10 minutes:
+
+```sh
+python tools/gate.py --run-tests                        # saves tests-<commit>.json under ~/.cache/dark-factory-exposure/gate
+python tools/gate.py E05 --tests <that file>            # against hackathon-submission
+python tools/gate.py E06 --tests <file> --against E05   # against an earlier entry on seeds 1-5
+python tools/gate.py E05 --tests <file> --record        # also write the verdict into E05 as `gate`
+python -m unittest tools/test_gate.py                   # the gate's own checks
+```
+
+Either side (Windows or WSL) works for the gate and the tests; the measurement stays in WSL.
+Note that `id` in the journal is not the experiment's name: entries E02-E04 are experiments
+E01-E03 (their `experiment` field).
 
 ### Cache
 
