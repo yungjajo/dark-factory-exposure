@@ -3,13 +3,19 @@
 Plays every `world_4.PROFILES` quarter for the chosen seeds against the service in this
 checkout's `stage-4/`, audits each played quarter with `world_4.audit` and scores it with
 `held.quarter_score` against `start_loss`: the loss of the version tagged
-`hackathon-submission` on the same quarter. That version is played from its own git worktree
-and its losses are cached outside the repo, so it is played once per (profile, seed).
+`hackathon-submission` on the same quarter. That version's `stage-4/` is taken with
+`git archive` into the cache directory and its losses are cached there, so it is played once
+per (profile, seed).
 
-    python tools/measure.py --quick                  seed 1
-    python tools/measure.py --full                   seeds 1-5
-    python tools/measure.py --holdout                seeds 101-105, kept out of the log
-    python tools/measure.py --seed N                 one seed
+Run it in WSL2 (Linux), not on Windows: there `POST /plans` sometimes takes more than the 1 s
+limit for reasons that have nothing to do with the code. The cache and every service's
+DATA_DIR are kept on the Linux file system (`~/.cache/...`), never under /mnt. See
+tools/README.md.
+
+    python3 tools/measure.py --quick                  seed 1
+    python3 tools/measure.py --full                   seeds 1-5
+    python3 tools/measure.py --holdout                seeds 101-105, kept out of the log
+    python3 tools/measure.py --seed N                 one seed
     options: --hypothesis TEXT, --no-log, --sim DIR
 
 Every run except --holdout (and --no-log) appends one entry to experiments.jsonl. Holdout
@@ -23,6 +29,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -30,6 +37,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -39,11 +47,13 @@ if importlib.util.find_spec("httpx") is None:
 
 import httpx  # noqa: E402  pylint: disable=wrong-import-position
 
+sys.dont_write_bytecode = True      # leave no __pycache__ in the simulator's directory
+
 REPO = pathlib.Path(__file__).resolve().parents[1]
 JOURNAL = REPO / "experiments.jsonl"
 BASELINE_TAG = "hackathon-submission"
-DEFAULT_SIM = pathlib.Path(r"C:\Users\albar\Projekty\dark-factory\starfield-buildathon-2026"
-                           r"\challenges\exposure\test")
+DEFAULT_SIM = pathlib.Path("/mnt/c/Users/albar/Projekty/dark-factory/starfield-buildathon-2026"
+                           "/challenges/exposure/test")
 CACHE = pathlib.Path(os.environ.get("MEASURE_CACHE") or
                      pathlib.Path.home() / ".cache" / "dark-factory-exposure" / "measure")
 MODES = {"quick": [1], "full": [1, 2, 3, 4, 5], "holdout": [101, 102, 103, 104, 105]}
@@ -57,16 +67,35 @@ def git(*args: str, cwd: pathlib.Path = REPO) -> str:
                           text=True).stdout.strip()
 
 
+def stage4_dirty() -> bool:
+    """Whether stage-4/ differs from HEAD. The checkout is shared with Windows git, which
+    writes CRLF (core.autocrlf=true there): compare the same way, or every file looks changed."""
+    return bool(git("-c", "core.autocrlf=true", "status", "--porcelain", "--", "stage-4"))
+
+
 def baseline_tree() -> tuple[str, pathlib.Path]:
-    """The tagged commit and a worktree of it outside the repo, made once."""
+    """The tagged commit and its `stage-4/`, taken once with `git archive` into the cache."""
     commit = git("rev-parse", f"{BASELINE_TAG}^{{commit}}")
-    tree = CACHE / f"worktree-{commit[:12]}"
-    if not (tree / "stage-4" / "app").is_dir():
-        if tree.exists():
-            git("worktree", "remove", "--force", str(tree))
-        tree.parent.mkdir(parents=True, exist_ok=True)
-        git("worktree", "add", "--detach", str(tree), commit)
+    tree = CACHE / f"baseline-{commit[:12]}"
+    if not (tree / "stage-4" / "app" / "__main__.py").is_file():
+        archive = subprocess.run(["git", "archive", "--format=tar", commit, "stage-4"],
+                                 cwd=REPO, check=True, capture_output=True).stdout
+        partial = CACHE / f"baseline-{commit[:12]}.partial"
+        shutil.rmtree(partial, ignore_errors=True)
+        partial.mkdir(parents=True)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            tar.extractall(partial, filter="data")
+        shutil.rmtree(tree, ignore_errors=True)
+        partial.rename(tree)
     return commit, tree
+
+
+def on_linux_fs(path: pathlib.Path, what: str) -> None:
+    """Refuse a path that is not on the Linux file system (a Windows drive under /mnt)."""
+    resolved = path.resolve()
+    if resolved.parts[:2] == ("/", "mnt"):
+        sys.exit(f"{what} must be on the Linux file system, not {resolved} "
+                 "(set MEASURE_CACHE to a directory under ~)")
 
 
 # --- the service ------------------------------------------------------------------------
@@ -87,7 +116,9 @@ class Service:
         self.url = ""
 
     def __enter__(self) -> "Service":
-        self.root = pathlib.Path(tempfile.mkdtemp(prefix="exposure-measure-"))
+        runs = CACHE / "run"
+        runs.mkdir(parents=True, exist_ok=True)
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix="exposure-measure-", dir=runs))
         data = self.root / "data"
         data.mkdir()
         port = free_port()
@@ -190,6 +221,7 @@ def play(sim, url: str, profile: str, seed: int, retries: list) -> dict:
     score 0, marked LATE. A broken rule or misreport is never played again."""
     for attempt in range(1, LATE_TRIES + 1):
         entry = play_once(sim, url, profile, seed)
+        entry["late_answers"] = attempt - 1 + bool(entry.get("late"))
         if not entry.get("late"):
             entry.pop("late", None)
             return entry
@@ -240,18 +272,23 @@ def summarize(held, runs: list[dict], starts: dict, profiles) -> dict:
             "start_loss": sum(r["start_loss"] for r in mine),
             "score": round(sum(r["score"] for r in mine) / len(mine), 1),
             "slowest_seconds": max(r["slowest_seconds"] for r in mine),
+            "late_answers": sum(r["late_answers"] for r in mine),
             "late": any(r.get("broke", "").startswith("LATE") for r in mine)}
-    # worst: lowest score; on a tie, the highest loss relative to start_loss
-    worst = min(per, key=lambda p: (per[p]["score"], -(per[p]["loss"] or float("inf")) /
-                                    per[p]["start_loss"]))
+    # worst: the one profile with the lowest score; null when two or more share it
+    lowest = min(v["score"] for v in per.values())
+    tied = [p for p, v in per.items() if v["score"] == lowest]
+    worst = tied[0] if len(tied) == 1 else None
     slowest = max(runs, key=lambda r: r["slowest_seconds"])
     return {
         "score": round(sum(r["score"] for r in runs) / len(runs), 1),
         "profiles": per, "worst_profile": worst,
         "broken": [{"profile": r["profile"], "seed": r["seed"], "error": r["broke"]}
                    for r in runs if "broke" in r],
+        # seconds: the slowest answer that came in time; late_answers: those past the 1 s
+        # limit (not timed), each followed by a repeat of the quarter or a LATE
         "slowest": {"seconds": slowest["slowest_seconds"], "profile": slowest["profile"],
-                    "seed": slowest["seed"]}}
+                    "seed": slowest["seed"],
+                    "late_answers": sum(r["late_answers"] for r in runs)}}
 
 
 def journal() -> list[dict]:
@@ -266,7 +303,7 @@ def log_entry(mode: str, seeds: list[int], hypothesis: str, summary: dict,
     past = journal()
     # before: the last logged result on the same seeds; with none, the tagged version (0.0)
     before = next((e["after"] for e in reversed(past) if e.get("seeds") == seeds), 0.0)
-    dirty = bool(git("status", "--porcelain", "--", "stage-4"))
+    dirty = stage4_dirty()
     entry = {
         "id": f"E{len(past):02d}",
         "date": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -286,12 +323,12 @@ def log_entry(mode: str, seeds: list[int], hypothesis: str, summary: dict,
 
 
 def table(summary: dict) -> str:
-    rows = ["| profile | loss | start_loss | score | slowest (s) |",
-            "|---|---:|---:|---:|---:|"]
+    rows = ["| profile | loss | start_loss | score | slowest (s) | late (> 1 s) |",
+            "|---|---:|---:|---:|---:|---:|"]
     for profile, v in summary["profiles"].items():
         loss = ("LATE" if v["late"] else "broke") if v["loss"] is None else f"{v['loss']:,}"
         rows.append(f"| {profile} | {loss} | {v['start_loss']:,} | {v['score']:.1f} | "
-                    f"{v['slowest_seconds']:.3f} |")
+                    f"{v['slowest_seconds']:.3f} | {v['late_answers']} |")
     return "\n".join(rows)
 
 
@@ -307,6 +344,10 @@ def main() -> None:
     parser.add_argument("--sim", type=pathlib.Path,
                         default=pathlib.Path(os.environ.get("EXPOSURE_SIM") or DEFAULT_SIM))
     args = parser.parse_args()
+
+    if os.name == "nt":
+        sys.exit("run measure.py in WSL2, not on Windows (see tools/README.md)")
+    on_linux_fs(CACHE, "the cache (and every DATA_DIR in it)")
 
     mode = "seed" if args.seed is not None else \
         next(m for m in MODES if getattr(args, m))
@@ -327,7 +368,8 @@ def main() -> None:
 
     summary = summarize(held, runs, starts, sim.PROFILES)
     print(f"\n{mode} {seeds}: score {summary['score']:.1f}, worst {summary['worst_profile']}, "
-          f"slowest {summary['slowest']['seconds']:.3f} s, broken {len(summary['broken'])}, "
+          f"slowest {summary['slowest']['seconds']:.3f} s "
+          f"(late {summary['slowest']['late_answers']}), broken {len(summary['broken'])}, "
           f"late_retries {len(retries)} (baseline {len(baseline_retries)})")
     print(table(summary))
 
