@@ -66,6 +66,34 @@ def safe_versions(st, adv):
     return vs
 
 
+def net_gain(st, dep, pkg, v, day):
+    """The weight on `day` of the deployment's open exposures on `pkg` that moving the package
+    to version `v` closes, less the weight of the exposures that `v` would open (advisories
+    on `pkg` that cover `v` but not what the deployment runs).  Accepted exposures weigh 0
+    (an acceptance of a pair also covers a later exposure of it); a new exposure's fix-by is
+    `day` plus its severity's days, so it is not overdue."""
+    held = st.exp[dep.id]
+    cur = dep.packages[pkg][0]
+    crit = dep.criticality
+    gain = 0
+    for aid in st.adv_by_pkg.get(pkg, ()):
+        adv = st.advisories[aid]
+        if adv.withdrawn is not None:
+            continue
+        if aid in held:
+            if adv.contains(v) or st.accepted_on(dep.id, aid, day):
+                continue
+            exploited = adv.exploited_day is not None and adv.exploited_day <= day
+            gain += weight(crit, adv.severity, exploited,
+                           held[aid] + severity_sla(adv.severity), day)
+        elif adv.contains(v) and not adv.contains(cur):
+            if st.accepted_on(dep.id, aid, day):
+                continue
+            exploited = adv.exploited_day is not None and adv.exploited_day <= day
+            gain -= weight(crit, adv.severity, exploited, day + severity_sla(adv.severity), day)
+    return gain
+
+
 def _closing_candidates(st, day):
     """Yield (dep, adv, opened_day, safe_list, first_index) for every open exposure on a
     deployment whose windows include `day` (and which is not frozen on it, and which is not
@@ -133,6 +161,7 @@ class Plan(object):
         self.shared_by_pkg = {}  # package -> versions of it that have a slot
         self.ups = []
         self.new_shared = []
+        self.gains = {}         # (dep id, package, version key) -> net_gain on the plan's day
 
     # ------------------------------------------------------------------ slots
     def taken(self):
@@ -249,12 +278,14 @@ class Plan(object):
         shared = self.shared
         bad = self.bad
         wait = None
+        best = None             # (net gain, version): the most risk closed, oldest on a tie
         for j in range(i, len(safe)):
             v = safe[j]
             if taken >= slots and not (nonplain and (pkg, v) in shared):
                 continue
             if dc.simple:
-                return v
+                best = self._better(best, dep_id, pkg, v)
+                continue
             k = (dep_id, pkg, v)
             w = bad.get(k, None)
             if w is not None:
@@ -275,15 +306,30 @@ class Plan(object):
                 X[pkg] = v
                 assert (w is None) == self.valid(dc, X), ("can_add differs from rule 3", k, w)
             if w is None:
-                return v
+                best = self._better(best, dep_id, pkg, v)
+                continue
             bad[k] = w
             if w is not False:
                 if wait is None:
                     wait = set()
                 wait.add(w)
+        if best is not None:
+            return best[1]
         if wait:
             self.wait = wait
         return None
+
+    def _better(self, best, dep_id, pkg, v):
+        """`best` or (gain, v), whichever closes more net risk; the older one on a tie
+        (versions come oldest first)."""
+        k = (dep_id, pkg, v)
+        g = self.gains.get(k)
+        if g is None:
+            st = self.st
+            g = self.gains[k] = net_gain(st, st.deployments[dep_id], pkg, v, self.day)
+        if best is None or g > best[0]:
+            return (g, v)
+        return best
 
     # ------------------------------------------------------------------- sets
     def _set_context(self, dep_id, dc):
