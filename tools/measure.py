@@ -1,0 +1,314 @@
+"""Measure stage-4 against the stage-4 simulator and log the result.
+
+Plays every `world_4.PROFILES` quarter for the chosen seeds against the service in this
+checkout's `stage-4/`, audits each played quarter with `world_4.audit` and scores it with
+`held.quarter_score` against `start_loss`: the loss of the version tagged
+`hackathon-submission` on the same quarter. That version is played from its own git worktree
+and its losses are cached outside the repo, so it is played once per (profile, seed).
+
+    python tools/measure.py --quick                  seed 1
+    python tools/measure.py --full                   seeds 1-5
+    python tools/measure.py --holdout                seeds 101-105, kept out of the log
+    python tools/measure.py --seed N                 one seed
+    options: --hypothesis TEXT, --no-log, --sim DIR
+
+Every run except --holdout (and --no-log) appends one entry to experiments.jsonl. Holdout
+results are written to the cache directory only.
+
+The simulator (world_4.py, held.py) is read from --sim, the environment variable EXPOSURE_SIM
+or the default path below; it is never copied into the repo. It needs httpx.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+if importlib.util.find_spec("httpx") is None:
+    sys.exit("measure.py needs httpx, which this Python does not have. Install it with:\n"
+             f"    \"{sys.executable}\" -m pip install httpx")
+
+import httpx  # noqa: E402  pylint: disable=wrong-import-position
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+JOURNAL = REPO / "experiments.jsonl"
+BASELINE_TAG = "hackathon-submission"
+DEFAULT_SIM = pathlib.Path(r"C:\Users\albar\Projekty\dark-factory\starfield-buildathon-2026"
+                           r"\challenges\exposure\test")
+CACHE = pathlib.Path(os.environ.get("MEASURE_CACHE") or
+                     pathlib.Path.home() / ".cache" / "dark-factory-exposure" / "measure")
+MODES = {"quick": [1], "full": [1, 2, 3, 4, 5], "holdout": [101, 102, 103, 104, 105]}
+HEALTH_WAIT = 30.0      # seconds a fresh service may take to answer /health
+
+
+# --- git --------------------------------------------------------------------------------
+
+def git(*args: str, cwd: pathlib.Path = REPO) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def baseline_tree() -> tuple[str, pathlib.Path]:
+    """The tagged commit and a worktree of it outside the repo, made once."""
+    commit = git("rev-parse", f"{BASELINE_TAG}^{{commit}}")
+    tree = CACHE / f"worktree-{commit[:12]}"
+    if not (tree / "stage-4" / "app").is_dir():
+        if tree.exists():
+            git("worktree", "remove", "--force", str(tree))
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        git("worktree", "add", "--detach", str(tree), commit)
+    return commit, tree
+
+
+# --- the service ------------------------------------------------------------------------
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class Service:
+    """`python -m app` from a stage-4 directory, on a free port with a fresh DATA_DIR;
+    stopped and its data removed on exit, whatever happened."""
+
+    def __init__(self, stage_dir: pathlib.Path, label: str):
+        self.stage_dir, self.label = stage_dir, label
+        self.proc = self.root = self.log = None
+        self.url = ""
+
+    def __enter__(self) -> "Service":
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix="exposure-measure-"))
+        data = self.root / "data"
+        data.mkdir()
+        port = free_port()
+        self.url = f"http://127.0.0.1:{port}"
+        env = {**os.environ, "PORT": str(port), "DATA_DIR": str(data),
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        self.log = open(self.root / "service.log", "w+b")  # noqa: SIM115
+        try:
+            self.proc = subprocess.Popen([sys.executable, "-m", "app"], cwd=self.stage_dir,
+                                         env=env, stdout=self.log, stderr=subprocess.STDOUT)
+            self.wait_healthy()
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def wait_healthy(self) -> None:
+        deadline = time.monotonic() + HEALTH_WAIT
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"{self.label} service exited with {self.proc.returncode}:"
+                                   f"\n{self.tail()}")
+            try:
+                if httpx.get(f"{self.url}/health", timeout=1).status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.1)
+        raise RuntimeError(f"{self.label} service not healthy in {HEALTH_WAIT:g} s:\n"
+                           f"{self.tail()}")
+
+    def tail(self) -> str:
+        self.log.flush()
+        self.log.seek(0)
+        return self.log.read().decode(errors="replace")[-2000:]
+
+    def __exit__(self, *_exc) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(10)
+        if self.log is not None:
+            self.log.close()
+        if self.root is not None:
+            # Windows may hold the files of a process that has just exited for a moment
+            for _ in range(20):
+                shutil.rmtree(self.root, ignore_errors=True)
+                if not self.root.exists():
+                    break
+                time.sleep(0.25)
+
+
+# --- playing ----------------------------------------------------------------------------
+
+def load_sim(sim_dir: pathlib.Path):
+    if not (sim_dir / "world_4.py").is_file() or not (sim_dir / "held.py").is_file():
+        sys.exit(f"no world_4.py / held.py in {sim_dir} (set --sim or EXPOSURE_SIM)")
+    sys.path.insert(0, str(sim_dir))
+    import held  # pylint: disable=import-outside-toplevel
+    import world_4  # pylint: disable=import-outside-toplevel
+    return world_4, held
+
+
+def play(sim, url: str, profile: str, seed: int) -> dict:
+    """One quarter, as `held.score` plays it: a broken rule, late answer or misreport scores
+    0 and is recorded in `broke`."""
+    service = sim.Http(url)
+    entry = {"profile": profile, "seed": seed}
+    started = time.monotonic()
+    try:
+        played = sim.World(sim.make_quarter(seed, profile=profile), service, 4)
+        played.play()
+        sim.audit(played)
+        entry["loss"] = played.result.loss
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        entry.update(loss=None, broke=f"{type(error).__name__}: {error}"[:300])
+    finally:
+        service.close()
+    entry.update(calls=service.calls, slowest_seconds=round(service.slowest, 3),
+                 seconds=round(time.monotonic() - started, 1))
+    return entry
+
+
+def start_losses(sim, quarters: list[tuple[str, int]]) -> dict:
+    """The tagged version's loss on each quarter, from the cache or played now."""
+    commit, tree = baseline_tree()
+    path = CACHE / f"start_loss-{commit[:12]}.json"
+    cache = json.loads(path.read_text()) if path.is_file() else {}
+    missing = [(p, s) for p, s in quarters if f"{p}|{s}" not in cache]
+    if missing:
+        print(f"start_loss: playing {len(missing)} quarter(s) on {BASELINE_TAG} "
+              f"({commit[:7]})", flush=True)
+        with Service(tree / "stage-4", "baseline") as service:
+            for profile, seed in missing:
+                got = play(sim, service.url, profile, seed)
+                if got["loss"] is None:
+                    sys.exit(f"{BASELINE_TAG} broke on {profile} seed {seed}: {got['broke']}")
+                print(f"  baseline {profile:12} seed {seed:4}: loss {got['loss']}  "
+                      f"slowest {got['slowest_seconds']:.3f} s  ({got['seconds']} s)",
+                      flush=True)
+                cache[f"{profile}|{seed}"] = got["loss"]
+                path.write_text(json.dumps(cache, indent=1, sort_keys=True))
+    return {(p, s): cache[f"{p}|{s}"] for p, s in quarters}
+
+
+# --- results ----------------------------------------------------------------------------
+
+def summarize(held, runs: list[dict], starts: dict, profiles) -> dict:
+    for run in runs:
+        run["start_loss"] = starts[(run["profile"], run["seed"])]
+        run["score"] = 0.0 if run["loss"] is None else \
+            held.quarter_score(run["loss"], run["start_loss"])
+    per = {}
+    for profile in profiles:
+        mine = [r for r in runs if r["profile"] == profile]
+        losses = [r["loss"] for r in mine]
+        per[profile] = {
+            "loss": None if None in losses else sum(losses),
+            "start_loss": sum(r["start_loss"] for r in mine),
+            "score": round(sum(r["score"] for r in mine) / len(mine), 1),
+            "slowest_seconds": max(r["slowest_seconds"] for r in mine)}
+    # worst: lowest score; on a tie, the highest loss relative to start_loss
+    worst = min(per, key=lambda p: (per[p]["score"], -(per[p]["loss"] or float("inf")) /
+                                    per[p]["start_loss"]))
+    slowest = max(runs, key=lambda r: r["slowest_seconds"])
+    return {
+        "score": round(sum(r["score"] for r in runs) / len(runs), 1),
+        "profiles": per, "worst_profile": worst,
+        "broken": [{"profile": r["profile"], "seed": r["seed"], "error": r["broke"]}
+                   for r in runs if "broke" in r],
+        "slowest": {"seconds": slowest["slowest_seconds"], "profile": slowest["profile"],
+                    "seed": slowest["seed"]}}
+
+
+def journal() -> list[dict]:
+    if not JOURNAL.is_file():
+        return []
+    return [json.loads(line) for line in JOURNAL.read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+
+
+def log_entry(mode: str, seeds: list[int], hypothesis: str, summary: dict) -> dict:
+    past = journal()
+    # before: the last logged result on the same seeds; with none, the tagged version (0.0)
+    before = next((e["after"] for e in reversed(past) if e.get("seeds") == seeds), 0.0)
+    dirty = bool(git("status", "--porcelain", "--", "stage-4"))
+    entry = {
+        "id": f"E{len(past):02d}",
+        "date": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "commit": git("rev-parse", "--short", "HEAD") + ("+dirty" if dirty else ""),
+        "hypothesis": hypothesis, "mode": mode, "seeds": seeds,
+        "before": before, "after": summary["score"],
+        "worst_profile": summary["worst_profile"],
+        "broken": summary["broken"],
+        "slowest": summary["slowest"],
+        "profiles": {p: {"score": v["score"], "loss": v["loss"],
+                         "start_loss": v["start_loss"]}
+                     for p, v in summary["profiles"].items()}}
+    with JOURNAL.open("a", encoding="utf-8", newline="\n") as out:
+        out.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return entry
+
+
+def table(summary: dict) -> str:
+    rows = ["| profile | loss | start_loss | score | slowest (s) |",
+            "|---|---:|---:|---:|---:|"]
+    for profile, v in summary["profiles"].items():
+        loss = "broke" if v["loss"] is None else f"{v['loss']:,}"
+        rows.append(f"| {profile} | {loss} | {v['start_loss']:,} | {v['score']:.1f} | "
+                    f"{v['slowest_seconds']:.3f} |")
+    return "\n".join(rows)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--quick", action="store_true", help="seed 1")
+    which.add_argument("--full", action="store_true", help="seeds 1-5")
+    which.add_argument("--holdout", action="store_true", help="seeds 101-105, not logged")
+    which.add_argument("--seed", type=int, help="one seed")
+    parser.add_argument("--hypothesis", default="", help="what this change should improve")
+    parser.add_argument("--no-log", action="store_true", help="do not append to the journal")
+    parser.add_argument("--sim", type=pathlib.Path,
+                        default=pathlib.Path(os.environ.get("EXPOSURE_SIM") or DEFAULT_SIM))
+    args = parser.parse_args()
+
+    mode = "seed" if args.seed is not None else \
+        next(m for m in MODES if getattr(args, m))
+    seeds = [args.seed] if args.seed is not None else MODES[mode]
+    sim, held = load_sim(args.sim)
+    quarters = [(p, s) for s in seeds for p in sim.PROFILES]
+
+    starts = start_losses(sim, quarters)
+    runs = []
+    with Service(REPO / "stage-4", "candidate") as service:
+        for profile, seed in quarters:
+            run = play(sim, service.url, profile, seed)
+            shown = run["broke"] if run["loss"] is None else f"loss {run['loss']}"
+            print(f"  {profile:12} seed {seed:4}: {shown}  start {starts[(profile, seed)]}  "
+                  f"slowest {run['slowest_seconds']:.3f} s  ({run['seconds']} s)", flush=True)
+            runs.append(run)
+
+    summary = summarize(held, runs, starts, sim.PROFILES)
+    print(f"\n{mode} {seeds}: score {summary['score']:.1f}, worst {summary['worst_profile']}, "
+          f"slowest {summary['slowest']['seconds']:.3f} s, broken {len(summary['broken'])}")
+    print(table(summary))
+
+    if mode == "holdout":
+        out = CACHE / "holdout"
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / f"{datetime.datetime.now():%Y%m%d-%H%M%S}.json"
+        path.write_text(json.dumps({"commit": git("rev-parse", "--short", "HEAD"),
+                                    "runs": runs, **summary}, indent=1))
+        print(f"holdout written to {path} (not logged)")
+    elif not args.no_log:
+        print(f"logged {log_entry(mode, seeds, args.hypothesis, summary)['id']} "
+              f"to {JOURNAL.name}")
+
+
+if __name__ == "__main__":
+    main()
