@@ -1,7 +1,9 @@
-"""Plans: rules 3 and 4 plus an independent, naive implementation of the section 14 policy."""
+"""Plans: rules 3 and 4 (plan_rules.py, from the spec) on random fleets, with a naive model of
+what the fleet runs and is exposed to."""
 import random
 import unittest
 
+import plan_rules
 from support import Svc, TOK
 
 
@@ -46,47 +48,19 @@ class Model(object):
                 if not h and (d, a) in self.expo:
                     del self.expo[(d, a)]
 
-    def weight(self, d, a, day):
-        w = self.deps[d]["crit"] * self.advs[a]["severity"]
-        ex = self.advs[a].get("exploited_day")
-        if ex is not None and ex <= day:
-            w *= 10
-        if day > self.expo[(d, a)]:
-            w *= 5
-        return w
-
-    def baseline(self, day, slots):
-        cand = []
-        for (d, a) in self.expo:
-            if day % 7 not in self.deps[d]["windows"]:
-                continue
-            adv = self.advs[a]
-            cur = self.deps[d]["pk"][adv["package"]]
-            newer = sorted(vt(v) for v in self.releases[adv["package"]] if vt(v) > vt(cur) and not inside(adv["ranges"], v))
-            if newer:
-                cand.append((-self.weight(d, a, day), d, a, ".".join(map(str, newer[0]))))
-        cand.sort()
-        out = {}
-        for _, d, a, v in cand:
-            if len(out) >= slots:
-                break
-            pkg = self.advs[a]["package"]
-            if (d, pkg) not in out:
-                out[(d, pkg)] = v
-        return sorted(({"deployment_id": d, "ecosystem": "plain", "package": p, "version": v} for (d, p), v in out.items()),
-                      key=lambda u: (u["deployment_id"], u["package"]))
-
-    def closers(self, day):
-        """Pairs allowed by rule 3 that would close at least one open exposure."""
-        pairs = set()
-        for (d, a) in self.expo:
-            if day % 7 not in self.deps[d]["windows"]:
-                continue
-            adv = self.advs[a]
-            cur = self.deps[d]["pk"][adv["package"]]
-            if any(vt(v) > vt(cur) and not inside(adv["ranges"], v) for v in self.releases[adv["package"]]):
-                pairs.add((d, adv["package"]))
-        return pairs
+    def instance(self, day, slots):
+        """The plan's day as plan_rules sees it: stage 1 has one ecosystem, no freezes, no
+        yanks and no requirements."""
+        inst = plan_rules.Instance(day, slots, lambda eco, a, b: (vt(a) > vt(b)) - (vt(a) < vt(b)))
+        for d, dep in self.deps.items():
+            inst.dep(d, day % 7 in dep["windows"], False,
+                     {("plain", p): v for p, v in dep["pk"].items()})
+        for p, versions in self.releases.items():
+            for v in versions:
+                inst.release("plain", p, v)
+        for (d, a) in sorted(self.expo):
+            inst.exposure(d, "plain", self.advs[a]["package"], self.advs[a]["ranges"], a)
+        return inst
 
 
 def random_fleet(s, rnd, ndeps=12, npk=5):
@@ -139,6 +113,8 @@ class TestPlans(unittest.TestCase):
         cls.s.stop()
 
     def test_baseline_matches_oracle_and_rules(self):
+        """Rules 3 and 4 hold on random fleets (the name is kept from when the plan was compared
+        with the starting policy of section 14)."""
         for seed in range(25):
             rnd = random.Random(seed)
             m = random_fleet(self.s, rnd)
@@ -148,25 +124,9 @@ class TestPlans(unittest.TestCase):
             self.assertEqual(st, 201, b)
             plan = b["plan"]
             self.assertEqual((plan["day"], plan["slots"]), (day, slots))
-            ups = plan["upgrades"]
-            self.assertEqual(ups, m.baseline(day, slots), "seed %d" % seed)
-            # rule 3
-            pairs = set()
-            for u in ups:
-                dep = m.deps[u["deployment_id"]]
-                self.assertIn(day % 7, dep["windows"])
-                self.assertIn(u["package"], dep["pk"])
-                self.assertIn(u["version"], m.releases[u["package"]])
-                self.assertGreater(vt(u["version"]), vt(dep["pk"][u["package"]]))
-                self.assertNotIn((u["deployment_id"], u["package"]), pairs)
-                pairs.add((u["deployment_id"], u["package"]))
-            self.assertLessEqual(len(ups), slots)
-            # rule 4 (and every upgrade closes something)
-            self.assertEqual(len(ups), min(slots, len(m.closers(day))), "seed %d" % seed)
-            for u in ups:
-                closes = [a for (d, a) in m.expo if d == u["deployment_id"] and m.advs[a]["package"] == u["package"]
-                          and not inside(m.advs[a]["ranges"], u["version"])]
-                self.assertTrue(closes)
+            inst = m.instance(day, slots)
+            ups = plan_rules.observed(inst, plan["upgrades"])
+            plan_rules.check(self, inst, ups, "seed %d day %d slots %d" % (seed, day, slots))
             # nothing about the fleet changed (rule 1)
             for d, dep in m.deps.items():
                 got = self.s.get("ops", "/deployments/" + d)[1]["deployment"]["packages"]
