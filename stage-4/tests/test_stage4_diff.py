@@ -1,6 +1,9 @@
 """K5: a workload that uses no stage-4 feature gets, from this service and from the real stage-3
 service (../stage-3), the same status and body for every request, except the added fields
-(`amended_day` and `withdrawn_day` on advisories, `accepted_until` on exposures)."""
+(`amended_day` and `withdrawn_day` on advisories, `accepted_until` on exposures) and the upgrades
+a plan picks: which upgrades go on a plan is the service's decision (stage-1.md §1). A plan's
+status, day and slots are compared with stage 3; its upgrades are checked against rules 3 and 4
+(plan_rules.py) with a model of what the workload told the service."""
 import json
 import os
 import random
@@ -10,6 +13,7 @@ import tempfile
 import time
 import unittest
 
+import plan_rules
 from support import ROOT, Svc, TOK, free_port
 
 DEPS = [
@@ -19,6 +23,19 @@ DEPS = [
 ]
 PKGS = ["p1", "p2", "p3", "app"]
 VERS = ["1.0.0", "1.1.0", "1.2.0", "2.0.0"]
+
+
+def vt(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def cmp(eco, a, b):
+    return (vt(a) > vt(b)) - (vt(a) < vt(b))
+
+
+def inside(ranges, v):
+    return any((r["introduced"] is None or vt(v) >= vt(r["introduced"]))
+               and (r["fixed"] is None or vt(v) < vt(r["fixed"])) for r in ranges)
 
 
 def strip(x):
@@ -61,12 +78,43 @@ class TestDifferential(unittest.TestCase):
         self.old.stop()
 
     def both(self, method, path, body=None, who=None, key=None, raw=None):
+        """Status and body from both services, which must match; returns the stage-3 answer and,
+        for a plan, this service's upgrades (the one part not compared)."""
         tok = None if who is None else TOK.get(who, who)
         a = self.old.call(method, path, body, token=tok, key=key, raw=raw)
         b = self.new.call(method, path, body, token=tok, key=key, raw=raw)
         self.assertEqual(a[0], b[0], (method, path, body, a, b))
+        mine = None
+        if path == "/plans" and b[0] == 201:
+            mine = b[1]["plan"].pop("upgrades")
+            a[1]["plan"].pop("upgrades")
         self.assertEqual(strip(b[1]), a[1], (method, path, body))
-        return a
+        return a if mine is None else (a[0], a[1], mine)
+
+    def check_plan(self, model, body, ups):
+        """Rules 3 and 4 for this service's plan, on the state the workload has built."""
+        day, slots = body["day"], body["slots"]
+        inst = plan_rules.Instance(day, slots, cmp)
+        for d in DEPS:
+            did = d["deployment_id"]
+            frozen = any(lo <= day <= hi for lo, hi in model["freezes"].get(did, []))
+            inst.dep(did, day % 7 in d["windows"], frozen, model["runs"].get(did, {}))
+        for (p, v), reqs in model["releases"].items():
+            inst.release("plain", p, v, reqs)
+        for p, v in model["yanked"]:
+            inst.yank("plain", p, v)
+        expected = set()
+        for did, runs in sorted(model["runs"].items()):
+            for aid, (pkg, ranges) in sorted(model["advs"].items()):
+                v = runs.get(("plain", pkg))
+                if v is not None and inside(ranges, v):
+                    inst.exposure(did, "plain", pkg, ranges, aid)
+                    expected.add((did, aid))
+        # the model's exposures are those stage 3 reports
+        listed = self.old.get("ops", "/exposures?limit=500")[1]["exposures"]
+        self.assertEqual({(e["deployment_id"], e["advisory_id"]) for e in listed}, expected, day)
+        ups = plan_rules.observed(inst, ups)
+        plan_rules.check(self, inst, ups, "day %d slots %d" % (day, slots))
 
     def run_seed(self, seed, steps):
         rng = random.Random(seed)
@@ -76,9 +124,30 @@ class TestDifferential(unittest.TestCase):
         self.both("POST", "/_test/reset", reset)
         k = [0]
 
+        model = {"releases": {}, "yanked": set(), "advs": {}, "runs": {}, "freezes": {}}
+        plans = [0]
+
         def post(path, body, who):
             k[0] += 1
-            return self.both("POST", path, body, who, "k%d" % k[0])
+            got = self.both("POST", path, body, who, "k%d" % k[0])
+            if got[0] not in (200, 201):
+                return got
+            if path == "/releases":
+                model["releases"][(body["package"], body["version"])] = [
+                    (r["package"], r["range"]) for r in body.get("requires", [])]
+            elif path == "/yanks":
+                model["yanked"].add((body["package"], body["version"]))
+            elif path == "/advisories":
+                model["advs"][body["advisory_id"]] = (body["package"], body["ranges"])
+            elif path.endswith("/scans"):
+                model["runs"][path.split("/")[2]] = {("plain", p["package"]): p["version"]
+                                                     for p in body["packages"]}
+            elif path == "/freezes":
+                model["freezes"].setdefault(body["deployment_id"], []).append((body["from"], body["until"]))
+            elif path == "/plans":
+                self.check_plan(model, body, got[2])
+                plans[0] += 1
+            return got
 
         day = 0
         advs = []
@@ -131,6 +200,7 @@ class TestDifferential(unittest.TestCase):
                 self.both("GET", "/summary", who="ops")
                 self.both("GET", "/exposures", who="t1")
                 self.both("GET", "/deployments/d1", who="ops")
+        self.assertGreater(plans[0], 0)
         top = self.both("GET", "/summary", who="ops")[1]["day"]
         for a in range(0, top + 1):
             self.both("GET", "/exposures?limit=500&as_of=%d" % a, who="ops")

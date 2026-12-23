@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 
+import plan_rules
 from support import ROOT, Svc, TOK, free_port
 
 ANY = {"introduced": None, "fixed": None}
@@ -642,6 +643,9 @@ class TestPlanOracle(Case):
         self.run_oracle(True, "ORACLE_BIG_N", 25, 31337)
 
     def run_oracle(self, big, env_n, default_n, default_seed):
+        """Rules 3 and 4 (plan_rules.py) on random fleets with requirements, yanks and shared
+        slots. The test names are kept from when the plan was compared with the starting policy;
+        the policy (Fleet.policy) now only shows that the fleets call for sets of upgrades."""
         rnd = random.Random(int(os.environ.get("ORACLE_SEED", default_seed)))
         checked = nonempty = sets_used = 0
         for n in range(int(os.environ.get(env_n, default_n))):
@@ -653,26 +657,42 @@ class TestPlanOracle(Case):
             slots = rnd.randint(0, 6)
             st, b = self.s.post("ops", "/plans", {"day": 2, "slots": slots})
             self.assertEqual(st, 201, b)
-            got = {d: {} for d in fl.deps}
-            for u in b["plan"]["upgrades"]:
-                p = u["package"]
-                got[u["deployment_id"]][p] = int(u["version"].split(".")[0])
-            want = fl.policy(slots)
-            self.assertEqual(got, want, (n, slots, vars(fl)))
-            # rules 1-5 of the plan itself
-            self.assertLessEqual(len(fl.slot_set(got)), slots)
-            for d, ups in got.items():
-                for p, v in ups.items():
-                    self.assertIn(v, fl.newer(d, p))
-                self.assertTrue(fl.allowed_together(d, ups), (n, d, ups))
-            if len(fl.slot_set(got)) < slots:
-                self.assertFalse(fl.closing_set_exists(got, slots), (n, got))
+            inst = fleet_instance(fl, 2, slots)
+            ups = plan_rules.observed(inst, b["plan"]["upgrades"])
+            plan_rules.check(self, inst, ups, "n %d slots %d fleet %s" % (n, slots, vars(fl)))
             checked += 1
-            nonempty += any(got.values())
-            sets_used += any(len(u) > 1 for u in got.values())
+            nonempty += bool(ups)
+            sets_used += any(len(u) > 1 for u in fl.policy(slots).values())
         if env_n not in os.environ:
             self.assertGreater(nonempty, default_n // 6)
             self.assertGreater(sets_used, 1)
+
+
+def fleet_instance(fl, day, slots):
+    """A Fleet on the plan's day as plan_rules sees it: every window open, no freezes."""
+    def cmp(eco, a, b):
+        x, y = tuple(int(p) for p in a.split(".")), tuple(int(p) for p in b.split("."))
+        return (x > y) - (x < y)
+
+    def eco(p):
+        return "wren" if p in fl.wren else "plain"
+
+    def bound(q, v):
+        return None if v is None else fl.ver(q, v)
+
+    inst = plan_rules.Instance(day, slots, cmp)
+    for p in fl.pool:
+        for v, reqs in fl.releases[p].items():
+            inst.release(eco(p), p, fl.ver(p, v),
+                         [(q, rng(bound(q, lo), bound(q, hi))) for q, (lo, hi) in sorted(reqs.items())])
+    for p, v in fl.yanked:
+        inst.yank(eco(p), p, fl.ver(p, v))
+    for d, info in sorted(fl.deps.items()):
+        inst.dep(d, True, False, {(eco(p), p): fl.ver(p, v) for p, v in info["run"].items()})
+    for d, a in fl.exposures():
+        inst.exposure(d, eco(a["pkg"]), a["pkg"],
+                      [rng(bound(a["pkg"], a["lo"]), bound(a["pkg"], a["hi"]))], a["id"])
+    return inst
 
 
 # --------------------------------------------------------------------------------------

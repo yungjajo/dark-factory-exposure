@@ -258,19 +258,39 @@ def start_losses(sim, quarters: list[tuple[str, int]], retries: list) -> dict:
 
 # --- results ----------------------------------------------------------------------------
 
+def change_pct(loss, start_loss: int):
+    """The quarter's loss against `start_loss` in percent, signed and not clipped (negative: a
+    lower loss); None for a quarter that broke."""
+    return None if loss is None else round(100 * (loss - start_loss) / start_loss, 3)
+
+
+def outcome(loss, reference: int) -> str:
+    """better / worse / equal against a reference loss; a broken quarter is worse."""
+    if loss is None or loss > reference:
+        return "worse"
+    return "better" if loss < reference else "equal"
+
+
 def summarize(held, runs: list[dict], starts: dict, profiles) -> dict:
+    """The score is the mean of `held.quarter_score` over the quarters (a broken quarter
+    scores 0), as `held.score` works it out, and each profile's score the mean over its
+    quarters; never a score of summed losses. Every quarter is kept with its signed change."""
     for run in runs:
         run["start_loss"] = starts[(run["profile"], run["seed"])]
         run["score"] = 0.0 if run["loss"] is None else \
             held.quarter_score(run["loss"], run["start_loss"])
+        run["change_pct"] = change_pct(run["loss"], run["start_loss"])
+        run["outcome"] = outcome(run["loss"], run["start_loss"])
     per = {}
     for profile in profiles:
         mine = [r for r in runs if r["profile"] == profile]
         losses = [r["loss"] for r in mine]
+        changes = [r["change_pct"] for r in mine]
         per[profile] = {
             "loss": None if None in losses else sum(losses),
             "start_loss": sum(r["start_loss"] for r in mine),
             "score": round(sum(r["score"] for r in mine) / len(mine), 1),
+            "change_pct_mean": None if None in changes else round(sum(changes) / len(changes), 3),
             "slowest_seconds": max(r["slowest_seconds"] for r in mine),
             "late_answers": sum(r["late_answers"] for r in mine),
             "late": any(r.get("broke", "").startswith("LATE") for r in mine)}
@@ -279,9 +299,20 @@ def summarize(held, runs: list[dict], starts: dict, profiles) -> dict:
     tied = [p for p, v in per.items() if v["score"] == lowest]
     worst = tied[0] if len(tied) == 1 else None
     slowest = max(runs, key=lambda r: r["slowest_seconds"])
+    # worst quarter: a broken one first, else the highest signed change
+    worst_q = max(runs, key=lambda r: (r["loss"] is None, r["change_pct"] or 0.0))
     return {
         "score": round(sum(r["score"] for r in runs) / len(runs), 1),
         "profiles": per, "worst_profile": worst,
+        "counts": {k: sum(r["outcome"] == k for r in runs) for k in ("better", "worse", "equal")},
+        "worst_quarter": {"profile": worst_q["profile"], "seed": worst_q["seed"],
+                          "score": worst_q["score"], "change_pct": worst_q["change_pct"]},
+        "quarters": [{"profile": r["profile"], "seed": r["seed"], "loss": r["loss"],
+                      "start_loss": r["start_loss"], "score": r["score"],
+                      "change_pct": r["change_pct"], "outcome": r["outcome"],
+                      "slowest_seconds": r["slowest_seconds"],
+                      "late_answers": r["late_answers"],
+                      **({"broke": r["broke"]} if "broke" in r else {})} for r in runs],
         "broken": [{"profile": r["profile"], "seed": r["seed"], "error": r["broke"]}
                    for r in runs if "broke" in r],
         # seconds: the slowest answer that came in time; late_answers: those past the 1 s
@@ -315,20 +346,29 @@ def log_entry(mode: str, seeds: list[int], hypothesis: str, summary: dict,
         "late_retries": retries,
         "slowest": summary["slowest"],
         "profiles": {p: {"score": v["score"], "loss": v["loss"],
-                         "start_loss": v["start_loss"]}
-                     for p, v in summary["profiles"].items()}}
+                         "start_loss": v["start_loss"], "change_pct_mean": v["change_pct_mean"]}
+                     for p, v in summary["profiles"].items()},
+        # against the tagged version, quarter by quarter (change_pct signed, not clipped)
+        "counts": summary["counts"], "worst_quarter": summary["worst_quarter"],
+        "quarters": summary["quarters"]}
     with JOURNAL.open("a", encoding="utf-8", newline="\n") as out:
         out.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return entry
 
 
 def table(summary: dict) -> str:
-    rows = ["| profile | loss | start_loss | score | slowest (s) | late (> 1 s) |",
-            "|---|---:|---:|---:|---:|---:|"]
+    rows = ["| profile | loss | start_loss | score | mean change % | slowest (s) | late (> 1 s) |",
+            "|---|---:|---:|---:|---:|---:|---:|"]
     for profile, v in summary["profiles"].items():
         loss = ("LATE" if v["late"] else "broke") if v["loss"] is None else f"{v['loss']:,}"
+        change = "-" if v["change_pct_mean"] is None else f"{v['change_pct_mean']:+.2f}"
         rows.append(f"| {profile} | {loss} | {v['start_loss']:,} | {v['score']:.1f} | "
-                    f"{v['slowest_seconds']:.3f} | {v['late_answers']} |")
+                    f"{change} | {v['slowest_seconds']:.3f} | {v['late_answers']} |")
+    c, w = summary["counts"], summary["worst_quarter"]
+    change = "broke" if w["change_pct"] is None else f"{w['change_pct']:+.2f} %"
+    rows += ["", f"quarters vs {BASELINE_TAG}: {c['better']} better, {c['worse']} worse, "
+                 f"{c['equal']} equal; worst {w['profile']} seed {w['seed']} "
+                 f"(score {w['score']:.1f}, loss {change})"]
     return "\n".join(rows)
 
 

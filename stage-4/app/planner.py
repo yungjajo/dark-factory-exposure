@@ -66,6 +66,60 @@ def safe_versions(st, adv):
     return vs
 
 
+HORIZON_CAP = 14         # days: how far ahead the next window is looked for
+
+
+def next_chance(dep, day):
+    """Days from `day` to the deployment's next window on which it is not frozen, as known now
+    (windows and freezes the service has been told; at most HORIZON_CAP)."""
+    wset = dep.wset
+    for g in range(1, HORIZON_CAP + 1):
+        d = day + g
+        if d % 7 in wset and not dep.frozen(d):
+            return g
+    return HORIZON_CAP
+
+
+def loss_until(crit, sev, exploited, fix_by, day, gap):
+    """The weights (spec section 11) an exposure adds on days `day` .. `day + gap - 1` if it stays
+    open until the next chance: weight on `day` for each day, five times on the days past
+    `fix_by`.  Criticality, severity and the exploit flag are taken as they are now."""
+    w = weight(crit, sev, exploited, day, day)          # never overdue on its own day here
+    over = max(0, min(gap, day + gap - 1 - fix_by))
+    return w * (gap + 4 * over)
+
+
+def net_gain(st, dep, pkg, v, day):
+    """The loss until the deployment's next chance (`loss_until`) of its open exposures on
+    `pkg` that moving the package to version `v` closes, less that of the exposures that `v`
+    would open (advisories
+    on `pkg` that cover `v` but not what the deployment runs).  Accepted exposures weigh 0
+    (an acceptance of a pair also covers a later exposure of it); a new exposure's fix-by is
+    `day` plus its severity's days, so it is not overdue."""
+    held = st.exp[dep.id]
+    cur = dep.packages[pkg][0]
+    crit = dep.criticality
+    gap = next_chance(dep, day)
+    gain = 0
+    for aid in st.adv_by_pkg.get(pkg, ()):
+        adv = st.advisories[aid]
+        if adv.withdrawn is not None:
+            continue
+        if aid in held:
+            if adv.contains(v) or st.accepted_on(dep.id, aid, day):
+                continue
+            exploited = adv.exploited_day is not None and adv.exploited_day <= day
+            gain += loss_until(crit, adv.severity, exploited,
+                               held[aid] + severity_sla(adv.severity), day, gap)
+        elif adv.contains(v) and not adv.contains(cur):
+            if st.accepted_on(dep.id, aid, day):
+                continue
+            exploited = adv.exploited_day is not None and adv.exploited_day <= day
+            gain -= loss_until(crit, adv.severity, exploited, day + severity_sla(adv.severity),
+                               day, gap)
+    return gain
+
+
 def _closing_candidates(st, day):
     """Yield (dep, adv, opened_day, safe_list, first_index) for every open exposure on a
     deployment whose windows include `day` (and which is not frozen on it, and which is not
@@ -133,6 +187,7 @@ class Plan(object):
         self.shared_by_pkg = {}  # package -> versions of it that have a slot
         self.ups = []
         self.new_shared = []
+        self.gains = {}         # (dep id, package, version key) -> net_gain on the plan's day
 
     # ------------------------------------------------------------------ slots
     def taken(self):
@@ -249,12 +304,14 @@ class Plan(object):
         shared = self.shared
         bad = self.bad
         wait = None
+        best = None             # (net gain, version): the most risk closed, oldest on a tie
         for j in range(i, len(safe)):
             v = safe[j]
             if taken >= slots and not (nonplain and (pkg, v) in shared):
                 continue
             if dc.simple:
-                return v
+                best = self._better(best, dep_id, pkg, v)
+                continue
             k = (dep_id, pkg, v)
             w = bad.get(k, None)
             if w is not None:
@@ -275,15 +332,30 @@ class Plan(object):
                 X[pkg] = v
                 assert (w is None) == self.valid(dc, X), ("can_add differs from rule 3", k, w)
             if w is None:
-                return v
+                best = self._better(best, dep_id, pkg, v)
+                continue
             bad[k] = w
             if w is not False:
                 if wait is None:
                     wait = set()
                 wait.add(w)
+        if best is not None:
+            return best[1]
         if wait:
             self.wait = wait
         return None
+
+    def _better(self, best, dep_id, pkg, v):
+        """`best` or (gain, v), whichever closes more net risk; the older one on a tie
+        (versions come oldest first)."""
+        k = (dep_id, pkg, v)
+        g = self.gains.get(k)
+        if g is None:
+            st = self.st
+            g = self.gains[k] = net_gain(st, st.deployments[dep_id], pkg, v, self.day)
+        if best is None or g > best[0]:
+            return (g, v)
+        return best
 
     # ------------------------------------------------------------------- sets
     def _set_context(self, dep_id, dc):
@@ -691,6 +763,41 @@ class Plan(object):
                 return
 
 
+def slot_order(st, day, cands):
+    """Sort the walk's list by gain per slot.  For every (deployment, package) on the list the
+    target is the version, among the newer non-yanked ones that close the exposure, with the
+    most net gain (`net_gain`, oldest on a tie).  A non-plain package moved to one version takes
+    one slot on however many deployments, so its exposures rank by the sum of the gains of every
+    deployment with that target; a plain upgrade takes a slot of its own and ranks by its own
+    gain.  A slot's exposures stay together, by weight; then deployment id, then advisory id.
+    Rules 3 and 4 do not depend on the order: the walk and the set search still decide."""
+    target = {}             # (dep id, package) -> (gain, version key)
+    for c in cands:
+        dep_id, pkg, safe, i = c[1], c[3], c[4], c[5]
+        k = (dep_id, pkg)
+        if k in target:
+            continue
+        dep = st.deployments[dep_id]
+        best = None
+        for v in safe[i:]:
+            g = net_gain(st, dep, pkg, v, day)
+            if best is None or g > best[0]:
+                best = (g, v)
+        target[k] = best
+    group = {}              # slot -> summed gain
+    for (dep_id, pkg), (g, v) in target.items():
+        sk = (pkg, v, "") if pkg[0] != "plain" else (pkg, v, dep_id)
+        group[sk] = group.get(sk, 0) + max(g, 0)
+
+    def key(c):
+        dep_id, pkg = c[1], c[3]
+        v = target[(dep_id, pkg)][1]
+        sk = (pkg, v, "") if pkg[0] != "plain" else (pkg, v, dep_id)
+        return (-group[sk], sk, c[0], dep_id, c[2].id)
+
+    cands.sort(key=key)
+
+
 def make_plan(st, day, slots):
     deadline = time.monotonic() + TIME_BUDGET
     cands = []
@@ -699,9 +806,9 @@ def make_plan(st, day, slots):
         # changed them has a day at most the plan's
         exploited = adv.exploited_day is not None and adv.exploited_day <= day
         fix_by = opened + severity_sla(adv.severity)
-        cands.append((-weight(dep.criticality, adv.severity, exploited, fix_by, day), dep.id, adv,
-                      adv.package, safe, i))
-    cands.sort(key=lambda c: (c[0], c[1], c[2].id))
+        cands.append((-loss_until(dep.criticality, adv.severity, exploited, fix_by, day,
+                                  next_chance(dep, day)), dep.id, adv, adv.package, safe, i))
+    slot_order(st, day, cands)
     plan = Plan(st, day, slots, deadline)
     STATS["plans"] += 1
     try:

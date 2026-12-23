@@ -1,6 +1,5 @@
 """Stage 2: ecosystems, yanks, freezes, slot-counting plans (against an independent oracle),
 export/import including a document from the real stage-1 service, and the dashboard page."""
-import functools
 import json
 import os
 import random
@@ -12,6 +11,7 @@ import tempfile
 import time
 import unittest
 
+import plan_rules
 from support import ROOT, Svc, TOK, free_port
 
 
@@ -403,6 +403,8 @@ class TestSlots(Case):
         self.assertEqual(self.s.post("ops", "/plans", {"day": 8, "slots": 1})[1]["plan"]["upgrades"][0]["ecosystem"] in ("heron", "crane"), True)
 
     def test_plain_takes_a_slot_each_and_wren_shares(self):
+        """Slots are counted as in "Plans": rules 3 and 4 (plan_rules.py) on every plan, and
+        with 5 slots all eight exposures close (4 plain slots, 1 wren slot shared by 4)."""
         self.s.reset(deployments=[{"deployment_id": "d%d" % i, "team_id": "t1", "criticality": 1, "windows": list(range(7))}
                                   for i in range(1, 5)])
         for eco in ("plain", "wren"):
@@ -411,12 +413,22 @@ class TestSlots(Case):
             self.adv("A-" + eco, eco, "a", [{"introduced": None, "fixed": "2.0.0"}], sev=50)
         for d in ("d1", "d2", "d3", "d4"):
             self.scan(d, [("plain", "a", "1.0.0"), ("wren", "a", "1.0.0")], 1)
-        # all eight exposures weigh the same; the order is deployment, then advisory:
-        # d1 plain (slot 1), d1 wren (slot 2, shared by d2..d4), then plain on d2, d3 ...
-        for slots, plain, wren in ((1, 1, 0), (2, 1, 4), (3, 2, 4), (5, 4, 4), (9, 4, 4)):
+        everything = sorted((d, eco) for d in ("d1", "d2", "d3", "d4") for eco in ("plain", "wren"))
+        for slots in (1, 2, 3, 5, 9):
+            inst = plan_rules.Instance(7 * slots, slots, lambda eco, a, b: CMP[eco](a, b))
+            for d in ("d1", "d2", "d3", "d4"):
+                inst.dep(d, True, False, {("plain", "a"): "1.0.0", ("wren", "a"): "1.0.0"})
+                for eco in ("plain", "wren"):
+                    inst.exposure(d, eco, "a", [{"introduced": None, "fixed": "2.0.0"}], "A-" + eco)
+            for eco in ("plain", "wren"):
+                for v in ("1.0.0", "2.0.0"):
+                    inst.release(eco, "a", v)
             ups = self.s.post("ops", "/plans", {"day": 7 * slots, "slots": slots})[1]["plan"]["upgrades"]
-            got = (len([u for u in ups if u["ecosystem"] == "plain"]), len([u for u in ups if u["ecosystem"] == "wren"]))
-            self.assertEqual(got, (plain, wren), "slots %d" % slots)
+            ups = plan_rules.observed(inst, ups)
+            plan_rules.check(self, inst, ups, "slots %d" % slots)
+            if slots >= 5:
+                self.assertEqual(sorted((u["deployment_id"], u["ecosystem"]) for u in ups), everything,
+                                 "slots %d" % slots)
 
 
 def _model_fleet(rnd, s, case):
@@ -489,73 +501,29 @@ def _inside(eco, ranges, v):
     return False
 
 
-def _oracle(m, day, slots):
-    expo = {}
+def _instance(m, day, slots):
+    """The plan's day as plan_rules sees it, from the model of what the fleet was told."""
+    inst = plan_rules.Instance(day, slots, lambda eco, a, b: CMP[eco](a, b))
     for did, dep in m["dep"].items():
-        for aid, adv in m["adv"].items():
+        frozen = any(lo <= day <= hi for lo, hi in m["freeze"].get(did, []))
+        inst.dep(did, day % 7 in dep["windows"], frozen, dep["pk"])
+    for (eco, p), texts in m["rel"].items():
+        for t in texts:
+            inst.release(eco, p, t)
+    for eco, p, t in m["yank"]:
+        inst.yank(eco, p, t)
+    for did, dep in sorted(m["dep"].items()):
+        for aid, adv in sorted(m["adv"].items()):
             v = dep["pk"].get((adv["eco"], adv["pkg"]))
             if v is not None and _inside(adv["eco"], adv["ranges"], v):
-                expo[(did, aid)] = 1 + sla(adv["sev"])
-
-    def weight(d, a):
-        w = m["dep"][d]["crit"] * m["adv"][a]["sev"]
-        if m["expl"].get(a, 10 ** 9) <= day:
-            w *= 10
-        if day > expo[(d, a)]:
-            w *= 5
-        return w
-
-    cands = []
-    for (d, a) in expo:
-        dep = m["dep"][d]
-        frozen = any(lo <= day <= hi for lo, hi in m["freeze"].get(d, []))
-        if day % 7 not in dep["windows"] or frozen:
-            continue
-        adv = m["adv"][a]
-        eco = adv["eco"]
-        cur = dep["pk"][(eco, adv["pkg"])]
-        versions = [t for t in m["rel"][(eco, adv["pkg"])]
-                    if CMP[eco](t, cur) > 0 and not _inside(eco, adv["ranges"], t)
-                    and not any(y[0] == eco and y[1] == adv["pkg"] and same(eco, y[2], t) for y in m["yank"])]
-        versions.sort(key=functools.cmp_to_key(CMP[eco]))
-        if versions:
-            cands.append((-weight(d, a), d, a, versions))
-    cands.sort(key=lambda c: c[:3])
-    plan = {}
-    slot_set = set()
-    plain = 0
-    for _, d, a, versions in cands:
-        adv = m["adv"][a]
-        eco, p = adv["eco"], adv["pkg"]
-        if (d, eco, p) in plan:
-            continue
-        for v in versions:
-            if eco == "plain":
-                if len(slot_set) + plain < slots:
-                    plan[(d, eco, p)] = v
-                    plain += 1
-                    break
-            else:
-                joined = [x for x in slot_set if x[0] == eco and x[1] == p and same(eco, x[2], v)]
-                if joined or len(slot_set) + plain < slots:
-                    plan[(d, eco, p)] = v
-                    slot_set.add(joined[0] if joined else (eco, p, v))
-                    break
-    return sorted(({"deployment_id": d, "ecosystem": e, "package": p, "version": v}
-                   for (d, e, p), v in plan.items()),
-                  key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"])), cands
-
-
-def _slots_used(ups):
-    taken = set()
-    for u in ups:
-        taken.add((u["ecosystem"], u["package"], u["version"]) if u["ecosystem"] != "plain"
-                  else (u["deployment_id"], "plain", u["package"]))
-    return len(taken)
+                inst.exposure(did, adv["eco"], adv["pkg"], adv["ranges"], aid)
+    return inst
 
 
 class TestPlanOracle(Case):
     def test_random_fleets_against_oracle(self):
+        """Rules 3 and 4 (plan_rules.py) on random fleets of every ecosystem with yanks and
+        freezes. The name is kept from when the plan was compared with the starting policy."""
         for seed in range(60):
             rnd = random.Random(seed)
             m = _model_fleet(rnd, self.s, self)
@@ -568,30 +536,11 @@ class TestPlanOracle(Case):
                     self.assertEqual(st, 201, b)
                     m["freeze"].setdefault(did, []).append((lo, hi))
             slots = rnd.choice([0, 1, 2, 3, 4, 6, 12, 100])
-            want, cands = _oracle(m, day, slots)
             st, b = self.s.post("ops", "/plans", {"day": day, "slots": slots})
             self.assertEqual(st, 201, b)
-            ups = b["plan"]["upgrades"]
-            self.assertEqual(ups, want, "seed %d day %d slots %d" % (seed, day, slots))
-            # rules 3 and 4, stated independently of the oracle's choice
-            self.assertLessEqual(_slots_used(ups), slots)
-            seen = set()
-            for u in ups:
-                key = (u["deployment_id"], u["ecosystem"], u["package"])
-                self.assertNotIn(key, seen)
-                seen.add(key)
-                dep = m["dep"][u["deployment_id"]]
-                self.assertIn(day % 7, dep["windows"])
-                self.assertFalse(any(lo <= day <= hi for lo, hi in m["freeze"].get(u["deployment_id"], [])))
-                cur = dep["pk"][(u["ecosystem"], u["package"])]
-                self.assertGreater(CMP[u["ecosystem"]](u["version"], cur), 0)
-                self.assertIn(u["version"], m["rel"][(u["ecosystem"], u["package"])])
-                self.assertFalse(any(y[0] == u["ecosystem"] and y[1] == u["package"] and same(u["ecosystem"], y[2], u["version"])
-                                     for y in m["yank"]))
-            if _slots_used(ups) < slots:
-                for _, d, a, versions in cands:
-                    eco, p = m["adv"][a]["eco"], m["adv"][a]["pkg"]
-                    self.assertIn((d, eco, p), seen, "rule 4: a closing upgrade is left (seed %d)" % seed)
+            inst = _instance(m, day, slots)
+            ups = plan_rules.observed(inst, b["plan"]["upgrades"])
+            plan_rules.check(self, inst, ups, "seed %d day %d slots %d" % (seed, day, slots))
             # nothing the deployments run has changed
             for did, dep in m["dep"].items():
                 got = self.s.get("ops", "/deployments/" + did)[1]["deployment"]["packages"]
