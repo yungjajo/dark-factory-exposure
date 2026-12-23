@@ -1,5 +1,9 @@
 # Dark Factory: Exposure track
 
+> After the hackathon we improved only the `stage-4/` planner and measured it ourselves with the
+> organisers' simulator; this is not a jury score. What changed, the results and the limits are in
+> [POST_HACKATHON.md](POST_HACKATHON.md).
+
 A four-seat BAND factory (Architect, Builder, Verifier, reviewer, all on Claude Code with
 `claude-sonnet-5-5`) built the Exposure service through all four stages. Each stage was dispatched
 with one message in its own BAND room. The code under `stage-N/` was written and committed by the
