@@ -12,6 +12,10 @@ NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 MAX_TOKEN_LEN = 4096
+# Days are exact integers of any practical size.  Python refuses to print one of more than 4,300
+# digits, so a day just below that made every read that adds to it (fix_by) fail for good; `as_of`
+# and `known` take up to 1,000 digits, and so does a day.
+DAY_LIMIT = 10 ** 1000
 
 
 class Invalid(Exception):
@@ -75,7 +79,7 @@ def req_int(value, name, lo=None, hi=None):
 
 
 def req_day(value, name="day"):
-    return req_int(value, name, lo=0)
+    return req_int(value, name, lo=0, hi=DAY_LIMIT - 1)
 
 
 def req_str(value, name):

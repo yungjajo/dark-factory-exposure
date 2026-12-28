@@ -1,0 +1,2 @@
+# measure.py only; the service itself has no dependencies.
+httpx==0.29.0

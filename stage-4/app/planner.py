@@ -120,6 +120,79 @@ def net_gain(st, dep, pkg, v, day):
     return gain
 
 
+class Gains(object):
+    """`net_gain` for one plan, worked out once per set of advisories.  The gain of moving a
+    package depends on the version only through which advisories cover it, so versions with the
+    same cover share one sum; at the maximum volume the plain sum over every version took longer
+    than the whole `TIME_BUDGET`, and the plan came back empty."""
+
+    def __init__(self, st, day):
+        self.st = st
+        self.day = day
+        self.gaps = {}          # dep id -> next_chance
+        self.advs = {}          # package -> [(bit, advisory, exploited on the day)], not withdrawn
+        self.covers = {}        # (package, version key) -> bits of the advisories that cover it
+        self.terms = {}         # (dep id, package) -> (closes, opens, {cover bits: gain})
+
+    def gap(self, dep):
+        g = self.gaps.get(dep.id)
+        if g is None:
+            g = self.gaps[dep.id] = next_chance(dep, self.day)
+        return g
+
+    def _advs(self, pkg):
+        lst = self.advs.get(pkg)
+        if lst is None:
+            advs = (self.st.advisories[aid] for aid in self.st.adv_by_pkg.get(pkg, ()))
+            lst = self.advs[pkg] = [
+                (1 << n, adv, adv.exploited_day is not None and adv.exploited_day <= self.day)
+                for n, adv in enumerate(a for a in advs if a.withdrawn is None)]
+        return lst
+
+    def _cover(self, pkg, v):
+        k = (pkg, v)
+        bits = self.covers.get(k)
+        if bits is None:
+            bits = 0
+            for bit, adv, _exploited in self._advs(pkg):
+                if adv.contains(v):
+                    bits |= bit
+            self.covers[k] = bits
+        return bits
+
+    def _terms(self, dep, pkg):
+        """What closing each open exposure on the package gains and what opening each new one
+        costs, as [(bit, loss)]."""
+        st, day = self.st, self.day
+        held = st.exp[dep.id]
+        cur = self._cover(pkg, dep.packages[pkg][0])
+        gap = self.gap(dep)
+        closes, opens = [], []
+        for bit, adv, exploited in self._advs(pkg):
+            opened = held.get(adv.id)
+            if (opened is None and cur & bit) or st.accepted_on(dep.id, adv.id, day):
+                continue
+            fix_by = (day if opened is None else opened) + severity_sla(adv.severity)
+            loss = loss_until(dep.criticality, adv.severity, exploited, fix_by, day, gap)
+            (opens if opened is None else closes).append((bit, loss))
+        return closes, opens, {}
+
+    def gain(self, dep, pkg, v):
+        k = (dep.id, pkg)
+        t = self.terms.get(k)
+        if t is None:
+            t = self.terms[k] = self._terms(dep, pkg)
+        closes, opens, known = t
+        bits = self._cover(pkg, v)
+        g = known.get(bits)
+        if g is None:
+            g = known[bits] = (sum(loss for bit, loss in closes if not bits & bit)
+                               - sum(loss for bit, loss in opens if bits & bit))
+        if CHECK:
+            assert g == net_gain(self.st, dep, pkg, v, self.day), ("Gains differs", k, v)
+        return g
+
+
 def _closing_candidates(st, day):
     """Yield (dep, adv, opened_day, safe_list, first_index) for every open exposure on a
     deployment whose windows include `day` (and which is not frozen on it, and which is not
@@ -169,7 +242,7 @@ class DepCtx(object):
 
 
 class Plan(object):
-    def __init__(self, st, day, slots, deadline):
+    def __init__(self, st, day, slots, deadline, gains=None):
         self.st = st
         self.day = day
         self.slots = slots
@@ -187,7 +260,7 @@ class Plan(object):
         self.shared_by_pkg = {}  # package -> versions of it that have a slot
         self.ups = []
         self.new_shared = []
-        self.gains = {}         # (dep id, package, version key) -> net_gain on the plan's day
+        self.gains = gains or Gains(st, day)
 
     # ------------------------------------------------------------------ slots
     def taken(self):
@@ -348,11 +421,7 @@ class Plan(object):
     def _better(self, best, dep_id, pkg, v):
         """`best` or (gain, v), whichever closes more net risk; the older one on a tie
         (versions come oldest first)."""
-        k = (dep_id, pkg, v)
-        g = self.gains.get(k)
-        if g is None:
-            st = self.st
-            g = self.gains[k] = net_gain(st, st.deployments[dep_id], pkg, v, self.day)
+        g = self.gains.gain(self.st.deployments[dep_id], pkg, v)
         if best is None or g > best[0]:
             return (g, v)
         return best
@@ -763,7 +832,7 @@ class Plan(object):
                 return
 
 
-def slot_order(st, day, cands):
+def slot_order(st, cands, gains):
     """Sort the walk's list by gain per slot.  For every (deployment, package) on the list the
     target is the version, among the newer non-yanked ones that close the exposure, with the
     most net gain (`net_gain`, oldest on a tie).  A non-plain package moved to one version takes
@@ -780,7 +849,7 @@ def slot_order(st, day, cands):
         dep = st.deployments[dep_id]
         best = None
         for v in safe[i:]:
-            g = net_gain(st, dep, pkg, v, day)
+            g = gains.gain(dep, pkg, v)
             if best is None or g > best[0]:
                 best = (g, v)
         target[k] = best
@@ -800,6 +869,7 @@ def slot_order(st, day, cands):
 
 def make_plan(st, day, slots):
     deadline = time.monotonic() + TIME_BUDGET
+    gains = Gains(st, day)
     cands = []
     for dep, adv, opened, safe, i in _closing_candidates(st, day):
         # severity, exploited_day and the criticality are the current ones: every request that
@@ -807,9 +877,9 @@ def make_plan(st, day, slots):
         exploited = adv.exploited_day is not None and adv.exploited_day <= day
         fix_by = opened + severity_sla(adv.severity)
         cands.append((-loss_until(dep.criticality, adv.severity, exploited, fix_by, day,
-                                  next_chance(dep, day)), dep.id, adv, adv.package, safe, i))
-    slot_order(st, day, cands)
-    plan = Plan(st, day, slots, deadline)
+                                  gains.gap(dep)), dep.id, adv, adv.package, safe, i))
+    slot_order(st, cands, gains)
+    plan = Plan(st, day, slots, deadline, gains)
     STATS["plans"] += 1
     try:
         plan.run(cands)

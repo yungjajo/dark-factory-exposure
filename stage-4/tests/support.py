@@ -1,4 +1,5 @@
 """Test support: run the service as a real subprocess and talk to it over HTTP."""
+import errno
 import http.client
 import json
 import os
@@ -20,6 +21,22 @@ def free_port():
     p = s.getsockname()[1]
     s.close()
     return p
+
+
+def connect(port, timeout=15, patience=45):
+    """A connected HTTPConnection.  The suites open one connection per request, and macOS has only
+    16,384 ports for them: when all are waiting to be closed (EADDRNOTAVAIL), wait for one."""
+    deadline = time.time() + patience
+    while True:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            conn.connect()
+            return conn
+        except OSError as exc:
+            conn.close()
+            if exc.errno != errno.EADDRNOTAVAIL or time.time() > deadline:
+                raise
+            time.sleep(0.5)
 
 
 class Svc(object):
@@ -72,7 +89,7 @@ class Svc(object):
 
     def call(self, method, path, body=None, token=None, key=None, raw=None, headers=None):
         """Return (status, parsed_json_or_None)."""
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        conn = connect(self.port)
         h = dict(headers or {})
         if token is not None:
             h["Authorization"] = "Bearer " + token
