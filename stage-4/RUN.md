@@ -1,6 +1,6 @@
 # Exposure — Stage 4: build and run
 
-Python 3.12, **standard library only** (no runtime dependency to download or justify).
+Python 3.14 (3.12 or later works), **standard library only** (no runtime dependency to download or justify).
 Run all commands from this directory (`stage-4/`).
 
 ## Build and start (one command each)
@@ -15,6 +15,24 @@ before that; start-up takes well under a second at the stage's maximum data volu
 service never needs outbound network access at run time.
 
 Without Docker: `PORT=8080 DATA_DIR=./data python -m app`.
+
+## Security
+
+* **Set `ADMIN_TOKEN` wherever anyone else can reach the port** (`-e ADMIN_TOKEN`).
+  `/_test/reset`, `/_test/import` and `/_test/export` then need `Authorization: Bearer
+  <ADMIN_TOKEN>`. The specification leaves them open, so without the variable they stay open (the
+  official harness needs that) and the service prints a warning at start: an export holds every
+  token, and a reset replaces them.
+* A request body may hold 1 MiB (`/_test/*`: 512 MiB). Anything longer, or a body whose framing is
+  malformed, is `422` and the connection is closed without reading the rest.
+* A day has at most 1,000 digits, like `as_of` and `known`; a longer one is `422`.
+* The journal and the snapshot hold the tokens in plain text; new files are readable by the
+  service's user only.
+* The container runs as the user `exposure` (uid 10001). A volume written by an earlier image
+  belongs to root; give it to that user once:
+  `docker run --rm --user 0 -v exposure-data:/data exposure-stage4 chown -R 10001 /data`.
+* The service speaks plain HTTP and does not limit how many connections a client opens: put a
+  proxy with TLS and connection limits in front of it on a shared network.
 
 ## Durability
 
@@ -46,7 +64,7 @@ ORACLE_N=600 ORACLE_SEED=7 python -B -m unittest discover -s tests -p test_stage
 
 The tests start the real service as a subprocess in a temporary data dir and kill it hard to
 prove restart durability. They also start the real `../stage-1`, `../stage-2` and `../stage-3` services to
-produce the documents the upgrade imports must accept. They need nothing beyond Python 3.12.
+produce the documents the upgrade imports must accept. They need nothing beyond Python 3.12 or later.
 
 ## Stage 3 at a glance
 

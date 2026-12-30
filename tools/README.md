@@ -13,7 +13,7 @@ Run it in **WSL2**, not on Windows: on Windows `POST /plans` sometimes takes mor
 
 ```sh
 python3 -m venv ~/.venv-exposure
-~/.venv-exposure/bin/python -m pip install httpx
+~/.venv-exposure/bin/python -m pip install -r tools/requirements.txt
 ```
 
 ### Commands

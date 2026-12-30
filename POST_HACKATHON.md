@@ -75,6 +75,21 @@ rules, so they failed as soon as the planner chose differently. `43d4498` replac
 with a check of rules 3 and 4 as the specification states them (`stage-4/tests/plan_rules.py`).
 After it, 130 tests run with 0 failures (gate record in E05).
 
+## Fixes after the review of 28 December 2026
+
+- **Empty plans at the maximum volume.** `slot_order` (E02) summed the gain of every version
+  separately. With 300 deployments and 600 advisories that took 0.56 s of processor time of the
+  0.6 s budget before the first upgrade was picked (`hackathon-submission`: 0.05 s), so on a busy
+  or slower computer the plan came back empty: 4 of 40 plans of `tests/plan_stress.py 6 40` with
+  three copies running at once, none on `hackathon-submission`. The gate measures the simulator's
+  quarters, not the maximum volume. It now takes 0.24 s, and no plan was empty. `Gains` in
+  `stage-4/app/planner.py` now works a sum out once per set of advisories; without a time limit the
+  plans are identical to those of `1155e54` (three fleets compared). `tests/test_plan_scale.py`
+  guards it. The scores above were not measured again.
+- **Security** (`stage-4/RUN.md`, "Security"): an optional `ADMIN_TOKEN` for `/_test/*`, limits on
+  the request body and on the size of a day, private data files, an unprivileged container user,
+  Python 3.14. `tests/test_security.py` covers them. The official harness was not run on this version.
+
 ## Limits
 
 - **Our own measurement, not a jury score.** The numbers above come from the simulator shipped to

@@ -7,7 +7,9 @@ All of it runs under one global lock, so check-replay-then-apply is atomic.  A m
 entry (state change + idempotency record + highest day) is made durable *before* the response
 text is handed back to the transport.
 """
+import hmac
 import json
+import os
 import re
 import threading
 from urllib.parse import parse_qsl, unquote
@@ -69,7 +71,8 @@ ROUTES = [
 
 
 class Service(object):
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, admin_token=None):
+        self.admin_token = admin_token
         self.lock = threading.Lock()
         self.store = Store(data_dir)
         self.state = State()
@@ -87,6 +90,15 @@ class Service(object):
         if self.store.entries_since_snapshot > 5000:
             self.store.write_snapshot(self.state.to_doc())
         self.ready = True
+
+    def admin_allowed(self, headers):
+        """Whether a request may use /_test/*: always without an ADMIN_TOKEN (the specification
+        leaves these calls open), else only with it as the bearer token."""
+        if self.admin_token is None:
+            return True
+        scheme, _, token = (headers.get("Authorization") or "").partition(" ")
+        return scheme.lower() == "bearer" and hmac.compare_digest(
+            token.encode("latin-1"), os.fsencode(self.admin_token))     # both as raw bytes
 
     # ---------------------------------------------------------------- entry
     def handle(self, method, target, headers, raw):
